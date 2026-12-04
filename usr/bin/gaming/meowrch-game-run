@@ -411,7 +411,6 @@ build_command() {
     # Add performance environment variables
     env_vars+=("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1")
     env_vars+=("__GL_THREADED_OPTIMIZATIONS=1")
-    env_vars+=("WINE_CPU_TOPOLOGY=4:2")
     
     # Apply optimizations in order - build command array properly
     if echo "$optimizations" | grep -q "gamemode"; then
