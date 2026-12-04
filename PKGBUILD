@@ -1,6 +1,6 @@
 # Maintainer: dimflix <dimflix.official@gmail.com>
 pkgname=meowrch-tools
-pkgver=3.0.0
+pkgver=3.2.0
 pkgrel=1
 pkgdesc="Performance optimization tools and scripts for Meowrch distribution"
 arch=('any')
@@ -32,6 +32,11 @@ package() {
     chmod +x "$pkgdir/usr/bin/core/"*
     chmod +x "$pkgdir/usr/bin/wrappers/"*
     chmod +x "$pkgdir/usr/bin/gaming/"*
+    
+    # Units and data files must not be executable
+    chmod 644 "$pkgdir/usr/lib/systemd/system/"*
+    chmod 644 "$pkgdir/usr/share/applications/"*
+    chmod 644 "$pkgdir/usr/share/pixmaps/"*
     
     # Create directories for user configs
     install -dm755 "$pkgdir/usr/share/meowrch-tools"
