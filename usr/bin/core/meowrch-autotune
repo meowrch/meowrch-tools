@@ -143,18 +143,33 @@ apply_cpu_optimizations() {
         "amd")
             # AMD-specific optimizations
             if [[ -f /sys/devices/system/cpu/amd_pstate/status ]]; then
-                # Use AMD P-State if available
-                echo "active" > /sys/devices/system/cpu/amd_pstate/status 2>/dev/null || true
-                log "AMD P-State enabled"
+                local status
+                status="$(cat /sys/devices/system/cpu/amd_pstate/status 2>/dev/null || echo unknown)"
+                if [[ "$status" == "active" ]]; then
+                    log "AMD P-State already active"
+                elif echo "active" > /sys/devices/system/cpu/amd_pstate/status 2>/dev/null; then
+                    log "AMD P-State enabled"
+                else
+                    # sysfs only accepts "disable"; switching the driver on is
+                    # done with the amd_pstate= kernel parameter
+                    log "AMD P-State is $status; to change it use the amd_pstate= kernel parameter"
+                fi
             fi
             
-            # Set AMD CPU governor
-            for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-                if [[ -f "$cpu" ]]; then
+            # schedutil only exists when the CPU is driven by amd-pstate in
+            # passive mode or by acpi-cpufreq; with amd-pstate-epp the driver
+            # offers powersave/performance and manages the clock itself
+            local available="/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"
+            local cpu
+            if [[ -r "$available" && " $(cat "$available") " == *" schedutil "* ]]; then
+                for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+                    [[ -f "$cpu" ]] || continue
                     echo "schedutil" > "$cpu" 2>/dev/null || true
-                fi
-            done
-            log "AMD CPU governor set to schedutil"
+                done
+                log "AMD CPU governor set to schedutil"
+            elif [[ -e "$available" ]]; then
+                log "AMD CPU governor left to the driver (available: $(cat "$available"))"
+            fi
             ;;
     esac
 }
@@ -180,28 +195,37 @@ apply_gpu_optimizations() {
             ;;
             
         "amd")
-            # AMD GPU optimizations
-            if [[ -d /sys/class/drm/card0/device ]]; then
+            # AMD GPU optimizations, on every card that exposes the knob:
+            # card0 is not necessarily the AMD GPU
+            local level_file
+            for level_file in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+                [[ -e "$level_file" ]] || continue
+                
                 # Enable high performance mode
-                echo "high" > /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || warn "Failed to set AMD GPU performance level"
+                echo "high" > "$level_file" 2>/dev/null || { warn "Failed to set AMD GPU performance level for ${level_file%/device/*}"; continue; }
                 
                 # Enable all power states
-                if [[ -f /sys/class/drm/card0/device/pp_dpm_sclk ]]; then
-                    echo "auto" > /sys/class/drm/card0/device/pp_dpm_sclk 2>/dev/null || true
+                if [[ -f "${level_file%/*}/pp_dpm_sclk" ]]; then
+                    echo "auto" > "${level_file%/*}/pp_dpm_sclk" 2>/dev/null || true
                 fi
                 
-                log "AMD GPU optimizations applied"
-            fi
+                log "AMD GPU optimizations applied for ${level_file%/device/*}"
+            done
             ;;
             
         "intel")
-            # Intel GPU optimizations
-            if [[ -f /sys/class/drm/card0/gt_max_freq_mhz ]]; then
-                # Set maximum GPU frequency
-                local max_freq=$(cat /sys/class/drm/card0/gt_max_freq_mhz)
-                echo "$max_freq" > /sys/class/drm/card0/gt_min_freq_mhz 2>/dev/null || true
-                log "Intel GPU frequency optimized"
-            fi
+            # Intel GPU optimizations, on the first card that reports a
+            # maximum frequency
+            local card max_freq
+            for card in /sys/class/drm/card*; do
+                if [[ -f "$card/gt_max_freq_mhz" ]]; then
+                    # Set maximum GPU frequency
+                    max_freq=$(cat "$card/gt_max_freq_mhz")
+                    echo "$max_freq" > "$card/gt_min_freq_mhz" 2>/dev/null || true
+                    log "Intel GPU frequency optimized for ${card##*/}"
+                    break
+                fi
+            done
             ;;
     esac
 }
@@ -209,56 +233,24 @@ apply_gpu_optimizations() {
 # Function to apply storage optimizations
 apply_storage_optimizations() {
     local storage_type="$1"
+    local device_name
     
     log "Applying storage optimizations for: $storage_type"
     
-    case "$storage_type" in
-        "ssd")
-            # SSD optimizations
-            for device in /sys/block/*/queue/scheduler; do
-                if [[ -f "$device" ]]; then
-                    device_name=$(basename $(dirname $(dirname "$device")))
-                    
-                    # Check if this device is SSD
-                    if [[ -f "/sys/block/$device_name/queue/rotational" ]] && [[ "$(cat "/sys/block/$device_name/queue/rotational")" == "0" ]]; then
-                        # Use none scheduler for SSDs
-                        if grep -q "none" "$device"; then
-                            echo "none" > "$device"
-                            log "Set none scheduler for SSD $device_name"
-                        fi
-                        
-                        # Optimize queue depth
-                        if [[ -f "/sys/block/$device_name/queue/nr_requests" ]]; then
-                            echo "128" > "/sys/block/$device_name/queue/nr_requests"
-                        fi
-                    fi
-                fi
-            done
-            ;;
-            
-        "hdd")
-            # HDD optimizations
-            for device in /sys/block/*/queue/scheduler; do
-                if [[ -f "$device" ]]; then
-                    device_name=$(basename $(dirname $(dirname "$device")))
-                    
-                    # Check if this device is HDD
-                    if [[ -f "/sys/block/$device_name/queue/rotational" ]] && [[ "$(cat "/sys/block/$device_name/queue/rotational")" == "1" ]]; then
-                        # Use mq-deadline scheduler for HDDs
-                        if grep -q "mq-deadline" "$device"; then
-                            echo "mq-deadline" > "$device"
-                            log "Set mq-deadline scheduler for HDD $device_name"
-                        fi
-                        
-                        # Optimize read-ahead
-                        if [[ -f "/sys/block/$device_name/queue/read_ahead_kb" ]]; then
-                            echo "4096" > "/sys/block/$device_name/queue/read_ahead_kb"
-                        fi
-                    fi
-                fi
-            done
-            ;;
-    esac
+    # I/O schedulers are owned by the udev rules from meowrch-settings (kyber,
+    # mq-deadline or bfq by device class) and are deliberately not touched here.
+    # Queue depths stay at the kernel defaults: capping them at 128 only lowered
+    # them for NVMe, which starts at 1023.
+    
+    # A larger read-ahead improves sequential reads on rotational disks,
+    # whichever disk the filesystem is on
+    for device_name in /sys/block/*; do
+        device_name=$(basename "$device_name")
+        if [[ "$(cat "/sys/block/$device_name/queue/rotational" 2>/dev/null)" == "1" && -f "/sys/block/$device_name/queue/read_ahead_kb" ]]; then
+            echo "4096" > "/sys/block/$device_name/queue/read_ahead_kb" 2>/dev/null || true
+            log "Set read-ahead to 4096 KB for HDD $device_name"
+        fi
+    done
 }
 
 # Function to apply RAM optimizations
@@ -267,23 +259,18 @@ apply_ram_optimizations() {
     
     log "Applying RAM optimizations for: ${ram_gb}GB"
     
-    # Adjust swappiness based on RAM amount
-    if [[ "$ram_gb" -ge 16 ]]; then
-        # High RAM: minimal swap usage
-        echo "vm.swappiness = 1" > /etc/sysctl.d/99-meowrch-ram.conf
-        log "Set swappiness to 1 for high RAM system"
-    elif [[ "$ram_gb" -ge 8 ]]; then
-        # Medium RAM: low swap usage
-        echo "vm.swappiness = 5" > /etc/sysctl.d/99-meowrch-ram.conf
-        log "Set swappiness to 5 for medium RAM system"
-    else
-        # Low RAM: moderate swap usage
-        echo "vm.swappiness = 10" > /etc/sysctl.d/99-meowrch-ram.conf
-        log "Set swappiness to 10 for low RAM system"
+    # Older versions wrote vm.swappiness = 1..10 into 99-meowrch-ram.conf
+    # depending on the RAM size. That fights the RAM-sized ZRAM configured by
+    # meowrch-settings: with ZRAM, compressing anonymous pages is far cheaper
+    # than re-reading evicted file cache from disk. swappiness is left to
+    # meowrch-settings and a leftover file from an old run is removed.
+    if [[ -f /etc/sysctl.d/99-meowrch-ram.conf ]]; then
+        rm -f /etc/sysctl.d/99-meowrch-ram.conf
+        log "Removed /etc/sysctl.d/99-meowrch-ram.conf (vm.swappiness is tuned for ZRAM by meowrch-settings)"
+        if [[ -f /etc/sysctl.d/70-meowrch-settings.conf || -f /etc/sysctl.d/99-meowrch-settings.conf ]]; then
+            sysctl -w vm.swappiness=100 &>/dev/null || true
+        fi
     fi
-    
-    # Apply immediately
-    sysctl -p /etc/sysctl.d/99-meowrch-ram.conf &> /dev/null || true
 }
 
 # Function to save configuration
