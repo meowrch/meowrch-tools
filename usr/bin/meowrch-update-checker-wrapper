@@ -27,5 +27,7 @@ for wayland_socket in /run/user/$USER_ID/wayland-*; do
     fi
 done
 
-# Run the actual update checker
-/usr/bin/update-meowrch check
+# Run the actual update checker. A missed check (no network yet, GitHub
+# unreachable) must not leave a failed unit behind: nothing can be done about
+# it here and the timer runs again on the next boot
+/usr/bin/update-meowrch check || true

@@ -8,6 +8,3 @@ Type=oneshot
 User=%i
 Group=%i
 ExecStart=/usr/bin/meowrch-update-checker-wrapper %i
-
-[Install]
-WantedBy=default.target
