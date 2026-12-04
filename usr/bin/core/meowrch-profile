@@ -60,13 +60,9 @@ GPU_PERFORMANCE_LEVEL="high"
 NVIDIA_POWER_LIMIT="max"
 
 # Memory Settings
-VM_SWAPPINESS="1"
+# vm.swappiness is left alone: meowrch-settings tunes it for the RAM-sized ZRAM
 VM_DIRTY_RATIO="15"
 VM_DIRTY_BACKGROUND_RATIO="5"
-
-# I/O Settings
-IO_SCHEDULER_SSD="none"
-IO_SCHEDULER_HDD="mq-deadline"
 
 # Network Settings
 NETWORK_CONGESTION="bbr"
@@ -93,13 +89,9 @@ GPU_PERFORMANCE_LEVEL="auto"
 NVIDIA_POWER_LIMIT="default"
 
 # Memory Settings
-VM_SWAPPINESS="10"
+# vm.swappiness is left alone: meowrch-settings tunes it for the RAM-sized ZRAM
 VM_DIRTY_RATIO="10"
 VM_DIRTY_BACKGROUND_RATIO="5"
-
-# I/O Settings
-IO_SCHEDULER_SSD="none"
-IO_SCHEDULER_HDD="mq-deadline"
 
 # Network Settings
 NETWORK_CONGESTION="bbr"
@@ -126,13 +118,9 @@ GPU_PERFORMANCE_LEVEL="low"
 NVIDIA_POWER_LIMIT="min"
 
 # Memory Settings
-VM_SWAPPINESS="60"
+# vm.swappiness is left alone: meowrch-settings tunes it for the RAM-sized ZRAM
 VM_DIRTY_RATIO="5"
 VM_DIRTY_BACKGROUND_RATIO="2"
-
-# I/O Settings
-IO_SCHEDULER_SSD="none"
-IO_SCHEDULER_HDD="mq-deadline"
 
 # Network Settings
 NETWORK_CONGESTION="cubic"
@@ -206,67 +194,31 @@ apply_gpu_settings() {
         esac
     fi
     
-    # AMD GPU settings
-    if [[ -f /sys/class/drm/card0/device/power_dpm_force_performance_level ]]; then
-        case "$performance_level" in
-            "high")
-                echo "high" > /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || warn "Failed to set high performance"
-                ;;
-            "low")
-                echo "low" > /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || warn "Failed to set low performance"
-                ;;
-            "auto")
-                echo "auto" > /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || warn "Failed to set auto performance"
-                ;;
-        esac
-    else
-        warn "AMD GPU power management not available (likely using NVIDIA GPU)"
-    fi
+    # AMD GPU settings: every card that exposes the knob. card0 is not
+    # necessarily the AMD GPU (it may be an Intel iGPU or an NVIDIA card)
+    shopt -s nullglob
+    for level_file in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+        if echo "$performance_level" > "$level_file" 2>/dev/null; then
+            log "AMD performance level set to $performance_level for ${level_file%/device/*}"
+        else
+            warn "Failed to set $performance_level performance for ${level_file%/device/*}"
+        fi
+    done
+    shopt -u nullglob
 }
 
 # Function to apply memory settings
 apply_memory_settings() {
-    local swappiness="$1"
-    local dirty_ratio="$2"
-    local dirty_background_ratio="$3"
+    local dirty_ratio="$1"
+    local dirty_background_ratio="$2"
     
-    log "Applying memory settings: swappiness=$swappiness, dirty_ratio=$dirty_ratio"
+    log "Applying memory settings: dirty_ratio=$dirty_ratio"
     
-    # Apply sysctl settings
-    sysctl -w vm.swappiness="$swappiness" &> /dev/null || warn "Failed to set swappiness"
+    # vm.swappiness is deliberately not touched: meowrch-settings tunes it for
+    # the RAM-sized ZRAM, and a low value makes the kernel drop file cache
+    # (slow disk reads) instead of compressing anonymous pages (fast)
     sysctl -w vm.dirty_ratio="$dirty_ratio" &> /dev/null || warn "Failed to set dirty_ratio"
     sysctl -w vm.dirty_background_ratio="$dirty_background_ratio" &> /dev/null || warn "Failed to set dirty_background_ratio"
-}
-
-# Function to apply I/O settings
-apply_io_settings() {
-    local scheduler_ssd="$1"
-    local scheduler_hdd="$2"
-    
-    log "Applying I/O settings: SSD=$scheduler_ssd, HDD=$scheduler_hdd"
-    
-    # Set schedulers based on device type
-    for device in /sys/block/*/queue/scheduler; do
-        if [[ -f "$device" ]]; then
-            device_name=$(basename $(dirname $(dirname "$device")))
-            
-            if [[ -f "/sys/block/$device_name/queue/rotational" ]]; then
-                rotational=$(cat "/sys/block/$device_name/queue/rotational")
-                
-                if [[ "$rotational" == "0" ]]; then
-                    # SSD
-                    if grep -q "$scheduler_ssd" "$device"; then
-                        echo "$scheduler_ssd" > "$device"
-                    fi
-                else
-                    # HDD
-                    if grep -q "$scheduler_hdd" "$device"; then
-                        echo "$scheduler_hdd" > "$device"
-                    fi
-                fi
-            fi
-        fi
-    done
 }
 
 # Function to apply network settings
@@ -339,8 +291,7 @@ apply_profile() {
     # Apply all settings
     apply_cpu_settings "$CPU_GOVERNOR" "$CPU_TURBO_ENABLED" "$CPU_IDLE_DISABLED"
     apply_gpu_settings "$GPU_PERFORMANCE_LEVEL" "$NVIDIA_POWER_LIMIT"
-    apply_memory_settings "$VM_SWAPPINESS" "$VM_DIRTY_RATIO" "$VM_DIRTY_BACKGROUND_RATIO"
-    apply_io_settings "$IO_SCHEDULER_SSD" "$IO_SCHEDULER_HDD"
+    apply_memory_settings "$VM_DIRTY_RATIO" "$VM_DIRTY_BACKGROUND_RATIO"
     apply_network_settings "$NETWORK_CONGESTION" "$NETWORK_QUEUE_DISCIPLINE"
     apply_audio_settings "$AUDIO_LATENCY" "$PIPEWIRE_QUANTUM"
     
