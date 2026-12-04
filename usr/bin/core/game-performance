@@ -77,16 +77,35 @@ restore_original_settings() {
         log "CPU governor restored to: $governor"
     fi
     
-    # Restore GPU settings (NVIDIA)
-    if command -v nvidia-smi &> /dev/null; then
-        # Reset to default clocks
-        nvidia-smi -rgc &> /dev/null || warn "Failed to reset NVIDIA GPU clocks"
-        nvidia-smi -rmc &> /dev/null || warn "Failed to reset NVIDIA memory clocks"
+    # Restore GPU settings (NVIDIA): only the GPUs whose clocks were locked
+    if [[ -f "$ORIGINAL_SETTINGS.nvidia_clocks" ]]; then
+        local index
+        for index in $(cat "$ORIGINAL_SETTINGS.nvidia_clocks"); do
+            nvidia-smi -i "$index" -rgc &> /dev/null || warn "Failed to reset NVIDIA GPU clocks for GPU $index"
+            nvidia-smi -i "$index" -rmc &> /dev/null || warn "Failed to reset NVIDIA memory clocks for GPU $index"
+        done
         log "NVIDIA GPU settings restored"
+    fi
+    
+    # Restore the CPU idle states that were disabled on enable
+    if command -v cpupower &> /dev/null; then
+        cpupower idle-set -E &> /dev/null || warn "Failed to re-enable CPU idle states"
     fi
     
     # Clean up
     rm -f "$ORIGINAL_SETTINGS".*
+}
+
+# NVIDIA GPUs that still have application clocks, one "index memory graphics"
+# line each. GeForce cards since Pascal do not have them and reject
+# nvidia-smi -ac, so they are skipped instead of warning on every start
+nvidia_cards_with_app_clocks() {
+    local index mem gfx
+    while IFS=', ' read -r index mem gfx; do
+        [[ $mem =~ ^[0-9]+$ && $gfx =~ ^[0-9]+$ ]] || continue
+        printf '%s %s %s\n' "$index" "$mem" "$gfx"
+    done < <(nvidia-smi --query-gpu=index,clocks.applications.memory,clocks.applications.graphics --format=csv,noheader,nounits)
+    return 0
 }
 
 # Function to enable gaming mode
@@ -114,14 +133,20 @@ enable_gaming_mode() {
             warn "Failed to set NVIDIA persistence mode"
         fi
         
-        # Lock clocks to maximum
-        max_clocks=$(nvidia-smi --query-gpu=clocks.max.memory,clocks.max.graphics --format=csv,noheader,nounits | tr ',' ' ')
-        if [[ -n "$max_clocks" ]]; then
-            if nvidia-smi -ac $max_clocks &> /dev/null; then
-                log "NVIDIA GPU clocks locked to maximum"
-            else
-                warn "Failed to set NVIDIA max clocks (may require cooling or power limit adjustment)"
-            fi
+        # Lock clocks to maximum, but only on the GPUs that have application clocks
+        local cards index mem gfx
+        cards="$(nvidia_cards_with_app_clocks)"
+        if [[ -z "$cards" ]]; then
+            info "NVIDIA application clocks are not supported on this GPU, leaving clocks to the driver"
+        else
+            while read -r index mem gfx; do
+                if nvidia-smi -i "$index" -ac "$mem" "$gfx" &> /dev/null; then
+                    echo "$index" >> "$ORIGINAL_SETTINGS.nvidia_clocks"
+                    log "NVIDIA GPU $index clocks locked to maximum"
+                else
+                    warn "Failed to set NVIDIA max clocks for GPU $index (may require cooling or power limit adjustment)"
+                fi
+            done <<< "$cards"
         fi
     fi
     
@@ -137,16 +162,9 @@ enable_gaming_mode() {
         cpupower idle-set -D 0 &> /dev/null || warn "Failed to disable CPU idle states"
     fi
     
-    # Set I/O scheduler to performance
-    for device in /sys/block/*/queue/scheduler; do
-        if [[ -f "$device" ]]; then
-            if grep -q "none" "$device"; then
-                echo "none" > "$device"
-            elif grep -q "mq-deadline" "$device"; then
-                echo "mq-deadline" > "$device"
-            fi
-        fi
-    done
+    # I/O schedulers are owned by the udev rules from meowrch-settings (kyber,
+    # mq-deadline or bfq by device class) and are deliberately not touched here:
+    # switching everything to "none" left HDDs without any scheduler
     
     # Enable gamemode if available
     if command -v gamemoded &> /dev/null; then
