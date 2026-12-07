@@ -22,7 +22,8 @@ export DISPLAY=":0"
 # For Wayland - check for wayland socket
 for wayland_socket in /run/user/$USER_ID/wayland-*; do
     if [ -S "$wayland_socket" ]; then
-        export WAYLAND_DISPLAY="$(basename "$wayland_socket")"
+        WAYLAND_DISPLAY="$(basename "$wayland_socket")"
+        export WAYLAND_DISPLAY
         break
     fi
 done

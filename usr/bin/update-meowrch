@@ -6,9 +6,21 @@
 set -euo pipefail
 
 # Constants
-readonly GITHUB_API_URL="https://api.github.com/repos/meowrch/meowrch/releases"
-readonly VERSION_FILE="/usr/local/share/meowrch/users/$(whoami)/version"
+readonly GITHUB_API_URL="${MEOWRCH_GITHUB_API_URL:-https://api.github.com/repos/meowrch/meowrch/releases?per_page=100}"
+readonly RAW_BASE_URL="${MEOWRCH_RAW_BASE_URL:-https://raw.githubusercontent.com/meowrch/meowrch/refs/tags}"
+readonly MIGRATIONS_DIR="migrations"
+readonly VERSION_FILE="${MEOWRCH_VERSION_FILE:-/usr/local/share/meowrch/users/$(whoami)/version}"
 readonly NOTIFICATION_STATE="$HOME/.local/state/meowrch-notifications"
+readonly BACKUP_DIR="$HOME/.local/state/meowrch/backups"
+readonly API_TIMEOUT=30
+
+# Set by create_pre_migration_backup(); reported in the final summary.
+PRE_MIGRATION_BACKUP=""
+
+# Releases are fetched at most once per run and reused. The unauthenticated
+# GitHub API allows 60 requests per hour per IP, and a single `status` or
+# `update` run would otherwise burn through several of them.
+_RELEASES_CACHE=""
 
 # Colors
 readonly GREEN='\033[0;32m'
@@ -29,9 +41,109 @@ error() {
     echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
+# Fetch the release list once per run.
+#
+# Returns non-zero when the API cannot be reached or does not answer with a
+# JSON array. Callers must handle that themselves: under `set -e` a bare
+# `releases=$(curl ...)` turns a flaky network into an unexplained exit code,
+# which is exactly what used to happen to `check` and `status`.
+fetch_releases() {
+    if [[ -n "$_RELEASES_CACHE" ]]; then
+        printf '%s' "$_RELEASES_CACHE"
+        return 0
+    fi
+
+    local data
+    if ! data=$(curl -fsSL --max-time "$API_TIMEOUT" --retry 2 --retry-delay 1 \
+        "$GITHUB_API_URL" 2>/dev/null); then
+        return 1
+    fi
+
+    # A captive portal or a proxy error page is still valid HTTP; make sure we
+    # actually got the release array before caching it.
+    if ! printf '%s' "$data" | jq -e 'type == "array"' > /dev/null 2>&1; then
+        return 1
+    fi
+
+    _RELEASES_CACHE="$data"
+    printf '%s' "$data"
+}
+
+# Migrations are published in two places:
+#
+#   1. as a GitHub release asset (how 3.x and 4.0/4.1 shipped)
+#   2. committed to the release tag at migrations/migrate_to_<version>*.py
+#
+# The repository is checked first because a tag always exists and cannot be
+# forgotten, while an asset is a manual upload step that silently leaves users
+# stranded when it is missed. Release assets remain supported so older versions
+# keep working.
+declare -A _MIGRATION_KIND_CACHE=()
+
+# Resolve the raw.githubusercontent URL for a migration in the release tag.
+# Tags in this repository have no "v" prefix, but accept both rather than
+# depending on that staying true.
+resolve_repo_migration_url() {
+    local version="$1"
+    local kind="$2"   # "light" | "full"
+    local tag candidate
+
+    for tag in "$version" "v$version"; do
+        if [[ "$kind" == "light" ]]; then
+            candidate="$RAW_BASE_URL/$tag/$MIGRATIONS_DIR/migrate_to_${version}_light.py"
+        else
+            candidate="$RAW_BASE_URL/$tag/$MIGRATIONS_DIR/migrate_to_$version.py"
+        fi
+        if curl -fsI --max-time "$API_TIMEOUT" "$candidate" > /dev/null 2>&1; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# Report where a version's migration lives: "repo-light", "repo-full",
+# "light", "full" or "none". Results are cached for the run.
+migration_kind() {
+    local version="$1"
+    local cached="${_MIGRATION_KIND_CACHE[$version]:-}"
+
+    if [[ -n "$cached" ]]; then
+        printf '%s' "$cached"
+        return 0
+    fi
+
+    local kind="" releases
+    if releases=$(fetch_releases); then
+        kind=$(echo "$releases" | jq -r \
+            --arg version "v$version" --arg version_no_v "$version" \
+            --arg light_filename "migrate_to_${version}_light.py" \
+            --arg full_filename "migrate_to_$version.py" '
+            .[] | select(.tag_name == $version or .tag_name == $version_no_v)
+            | [.assets[].name] as $names
+            | if ($names | index($light_filename)) then "light"
+              elif ($names | index($full_filename)) then "full"
+              else empty end' | head -n1)
+    fi
+
+    if [[ -z "$kind" ]]; then
+        kind="none"
+        if resolve_repo_migration_url "$version" light > /dev/null; then
+            kind="repo-light"
+        elif resolve_repo_migration_url "$version" full > /dev/null; then
+            kind="repo-full"
+        fi
+    fi
+
+    _MIGRATION_KIND_CACHE[$version]="$kind"
+    printf '%s' "$kind"
+}
+
 # Get current version
 get_current_version() {
-    local base_dir="/usr/local/share/meowrch/users/$(whoami)"
+    local base_dir
+    base_dir=$(dirname "$VERSION_FILE")
     
     # Check for incomplete installation
     if [[ -f "$base_dir/.installing" ]]; then
@@ -49,14 +161,19 @@ get_current_version() {
 
 # Get latest version from GitHub
 get_latest_version() {
-    curl -s "$GITHUB_API_URL" | jq -r '.[0].tag_name' | sed 's/^v//'
+    local releases
+    releases=$(fetch_releases) || return 1
+    # The API returns releases newest-first, but sort by version rather than
+    # trusting that: a back-ported patch release is published later and would
+    # otherwise be reported as the latest.
+    echo "$releases" | jq -r '.[].tag_name // empty' | sed 's/^v//' | sort -V | tail -n1
 }
 
 # Find latest version with migration file
 get_latest_version_with_migration() {
     local releases
-    releases=$(curl -s "$GITHUB_API_URL")
-    
+    releases=$(fetch_releases) || return 1
+
     for version in $(echo "$releases" | jq -r '.[].tag_name' | sed 's/^v//'); do
         local migration_exists
         migration_exists=$(echo "$releases" | jq --arg version "v$version" --arg version_no_v "$version" \
@@ -65,8 +182,8 @@ get_latest_version_with_migration() {
             .[] | select(.tag_name == $version or .tag_name == $version_no_v) | 
             .assets[] | select(.name == $full_filename or .name == $light_filename) | .name'
         )
-        
-        if [[ -n "$migration_exists" ]]; then
+
+        if [[ -n "$migration_exists" ]] || [[ "$(migration_kind "$version")" != "none" ]]; then
             echo "$version"
             return 0
         fi
@@ -82,7 +199,7 @@ get_versions_with_migrations() {
     local target_version="${2:-}"  # Опциональная целевая версия
     
     local releases
-    releases=$(curl -s "$GITHUB_API_URL")
+    releases=$(fetch_releases) || return 1
     
     local versions=()
     while IFS= read -r version; do
@@ -96,63 +213,63 @@ get_versions_with_migrations() {
             continue
         fi
         
-        # Проверяем наличие миграционного файла (любого типа)
-        local migration_exists
-        migration_exists=$(echo "$releases" | jq -r --arg version "v$version" --arg version_no_v "$version" --arg full_filename "migrate_to_$version.py" --arg light_filename "migrate_to_${version}_light.py" '
-            .[] | select(.tag_name == $version or .tag_name == $version_no_v) | 
-            .assets[] | select(.name == $full_filename or .name == $light_filename) | .name'
-        )
-        
-        if [[ -n "$migration_exists" ]]; then
+        # Проверяем наличие миграционного файла (ассет релиза или migrations/ в теге)
+        local kind
+        kind=$(migration_kind "$version")
+
+        if [[ "$kind" != "none" ]]; then
             versions+=("$version")
         fi
     done < <(echo "$releases" | jq -r '.[].tag_name' | sed 's/^v//' | sort -V)
-    
+
+    # Print nothing at all when the list is empty: an empty array expands to no
+    # arguments, and `printf '%s\n'` with no arguments still emits a blank line,
+    # which callers would read as one version with an empty name.
+    if [[ ${#versions[@]} -eq 0 ]]; then
+        return 0
+    fi
     printf '%s\n' "${versions[@]}"
 }
 
 # A new function for determining the migration type
 get_migration_type() {
     local version="$1"
-    local releases
-    releases=$(curl -s "$GITHUB_API_URL")
-    
-    # Checking for easy migration
-    local light_migration
-    light_migration=$(echo "$releases" | jq -r --arg version "v$version" --arg version_no_v "$version" --arg filename "migrate_to_${version}_light.py" '
-        .[] | select(.tag_name == $version or .tag_name == $version_no_v) | 
-        .assets[] | select(.name == $filename) | .name'
-    )
-    
-    if [[ -n "$light_migration" ]]; then
-        echo "light"
-        return 0
+    local kind
+    # The release list is fetched lazily inside migration_kind(); a failure here
+    # must not look like "this version has no migration".
+    if ! releases=$(fetch_releases); then
+        return 1
     fi
-    
-    # Checking for a full migration
-    local full_migration
-    full_migration=$(echo "$releases" | jq -r --arg version "v$version" --arg version_no_v "$version" --arg filename "migrate_to_$version.py" '
-        .[] | select(.tag_name == $version or .tag_name == $version_no_v) | 
-        .assets[] | select(.name == $filename) | .name'
-    )
-    
-    if [[ -n "$full_migration" ]]; then
-        echo "full"
-        return 0
-    fi
-    
+    kind=$(migration_kind "$version")
+
+    case "$kind" in
+        light|repo-light)
+            echo "light"
+            return 0
+            ;;
+        full|repo-full)
+            echo "full"
+            return 0
+            ;;
+    esac
+
     return 1
 }
 
 # Get all releases, sorted by version
 get_all_releases() {
-    curl -s "$GITHUB_API_URL" | jq -r '.[].tag_name' | sed 's/^v//' | sort -V
+    local releases
+    releases=$(fetch_releases) || return 1
+    echo "$releases" | jq -r '.[].tag_name' | sed 's/^v//' | sort -V
 }
 
 # Set version
 set_version() {
     local version="$1"
     sudo mkdir -p "$(dirname "$VERSION_FILE")"
+    # The file is kept read-only between runs, so clear the write bit before
+    # rewriting it instead of relying on `tee` running as root to bypass it.
+    sudo chmod u+w "$VERSION_FILE" 2>/dev/null || true
     echo "$version" | sudo tee "$VERSION_FILE" > /dev/null
     sudo chmod 444 "$VERSION_FILE"
     log "✅ Version updated to $version"
@@ -170,8 +287,10 @@ version_gt() {
 show_migration_preview() {
     local migration_file="$1"
     local version="$2"
-    
-    log "📋 Previewing migration file migrate_to_$version.py"
+    local filename
+    filename=$(basename "$migration_file")
+
+    log "📋 Previewing migration file $filename"
     log "💡 Use arrows to navigate, 'q' to exit preview"
     echo "" >&2
     
@@ -179,7 +298,7 @@ show_migration_preview() {
     local temp_preview="/tmp/migration-preview-$$"
     {
         echo "==================== MIGRATION PREVIEW ===================="
-        echo "File: migrate_to_$version.py"
+        echo "File: $filename"
         echo "Version: $version"
         echo "=========================================================="
         echo ""
@@ -229,170 +348,314 @@ show_migration_preview() {
     done
 }
 
+# Compare a downloaded release asset against the digest the GitHub API reports.
+#
+# The asset is a script that runs with sudo inside it, so a truncated download
+# or a swapped file must not reach python3. GitHub returns "sha256:<hex>" in
+# assets[].digest; older API responses omit it, in which case the check is
+# skipped with a warning instead of silently passing.
+verify_asset_digest() {
+    local file="$1"
+    local expected="$2"
+    local name="$3"
+
+    if [[ -z "$expected" || "$expected" == "null" ]]; then
+        warn "GitHub reported no digest for $name — skipping integrity check"
+        return 0
+    fi
+
+    local actual
+    actual="sha256:$(sha256sum "$file" | awk '{print $1}')"
+    if [[ "$actual" != "$expected" ]]; then
+        error "Checksum mismatch for $name — refusing to run it"
+        error "  expected: $expected"
+        error "  actual:   $actual"
+        return 1
+    fi
+
+    log "🔐 sha256 verified for $name"
+}
+
+# Back up everything a full migration rewrites, before it runs.
+#
+# Full migrations replace large parts of ~/.config, so a failure halfway through
+# used to leave the user with a half-applied system and no way back. The
+# archive lands in $BACKUP_DIR and is also kept when the migration fails.
+#
+# Returns 1 when the backup could not be made: the caller must abort, because
+# proceeding would break the guarantee this function exists to provide.
+# MEOWRCH_SKIP_BACKUP=1 opts out explicitly.
+create_pre_migration_backup() {
+    local version="$1"
+    local stamp archive rc
+    local -a targets=()
+    local -a excludes=(
+        "--exclude=*/Cache"
+        "--exclude=*/Cache/*"
+        "--exclude=*/cache"
+        "--exclude=*/cache/*"
+        "--exclude=*/Code Cache"
+        "--exclude=*/Code Cache/*"
+        "--exclude=*/CachedData"
+        "--exclude=*/CachedData/*"
+        "--exclude=*/GPUCache"
+        "--exclude=*/GPUCache/*"
+        "--exclude=*/ShaderCache"
+        "--exclude=*/ShaderCache/*"
+        "--exclude=*.log"
+    )
+
+    PRE_MIGRATION_BACKUP=""
+
+    if [[ -n "${MEOWRCH_SKIP_BACKUP:-}" ]]; then
+        warn "MEOWRCH_SKIP_BACKUP is set — running without a pre-migration backup"
+        return 0
+    fi
+
+    [[ -d "$HOME/.config" ]] && targets+=(".config")
+    [[ -d "$HOME/.local/share/pawlette" ]] && targets+=(".local/share/pawlette")
+    [[ -d "$HOME/.local/state/pawlette" ]] && targets+=(".local/state/pawlette")
+
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        warn "Nothing to back up — $HOME/.config is missing"
+        return 0
+    fi
+
+    if ! mkdir -p "$BACKUP_DIR"; then
+        error "Could not create $BACKUP_DIR"
+        return 1
+    fi
+
+    stamp=$(date +%Y%m%d-%H%M%S)
+    log "📦 Backing up ${targets[*]} (this can take a minute)..."
+
+    # tar exits 1 with "file changed as we read it" on a live config tree; that
+    # is expected and the archive is still usable, so tolerate it. pipefail has
+    # to be relaxed or the zstd stage would mask tar's real status.
+    set +o pipefail
+    if command -v zstd > /dev/null 2>&1; then
+        archive="$BACKUP_DIR/pre-${version}-${stamp}.tar.zst"
+        tar -C "$HOME" "${excludes[@]}" --warning=no-file-changed -cf - "${targets[@]}" 2>/dev/null \
+            | zstd -q -T0 -3 -o "$archive"
+        rc=$?
+    else
+        archive="$BACKUP_DIR/pre-${version}-${stamp}.tar.gz"
+        tar -C "$HOME" "${excludes[@]}" --warning=no-file-changed -czf "$archive" "${targets[@]}" 2>/dev/null
+        rc=$?
+    fi
+    set -o pipefail
+
+    if [[ $rc -ne 0 && $rc -ne 1 ]]; then
+        error "Backup failed (tar exit $rc)"
+        return 1
+    fi
+    if [[ ! -s "$archive" ]]; then
+        error "Backup archive $archive is missing or empty"
+        return 1
+    fi
+
+    PRE_MIGRATION_BACKUP="$archive"
+    log "📦 Backup: $archive ($(du -h "$archive" | cut -f1))"
+    return 0
+}
+
+# Download a migration script into *dest*, from the release tag or the asset.
+#
+# $1 version, $2 kind (light|full|repo-light|repo-full), $3 release JSON, $4 dest
+download_migration() {
+    local version="$1"
+    local kind="$2"
+    local release_data="$3"
+    local dest="$4"
+
+    local filename url digest=""
+    if [[ "$kind" == "light" || "$kind" == "repo-light" ]]; then
+        filename="migrate_to_${version}_light.py"
+    else
+        filename="migrate_to_$version.py"
+    fi
+
+    if [[ "$kind" == repo-* ]]; then
+        if ! url=$(resolve_repo_migration_url "$version" "${kind#repo-}"); then
+            error "Could not find $filename in the $version tag"
+            return 1
+        fi
+        log "📥 Downloading $filename from the release tag..."
+    else
+        url=$(echo "$release_data" | jq -r --arg f "$filename" '.assets[] | select(.name == $f) | .browser_download_url')
+        digest=$(echo "$release_data" | jq -r --arg f "$filename" '.assets[] | select(.name == $f) | .digest // empty')
+        log "📥 Downloading $filename..."
+    fi
+
+    if ! curl -fL -s --retry 3 --connect-timeout 15 "$url" -o "$dest"; then
+        error "Failed to download $filename"
+        return 1
+    fi
+
+    # A release asset carries a digest from the API; a file fetched from an
+    # immutable tag does not, so fall back to a syntax check there. Either way
+    # the file must compile before anything runs it.
+    if [[ -n "$digest" ]]; then
+        verify_asset_digest "$dest" "$digest" "$filename" || return 1
+    fi
+
+    if ! python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$dest" 2>/dev/null; then
+        error "$filename is not valid Python — refusing to run it"
+        return 1
+    fi
+
+    return 0
+}
+
 # Download and execute migration
 run_migration() {
     local version="$1"
     local migration_type="$2"  # "full" or "light"
     local temp_dir="/tmp/meowrch-update-$version"
-    
+
     # Delete the old folder if it exists
     rm -rf "$temp_dir"
     mkdir -p "$temp_dir"
-    
+
     log "🔄 Checking update to version $version (type: $migration_type)..."
-    
+
     # Getting the release data
-    local release_data
-    release_data=$(curl -s "$GITHUB_API_URL" | jq --arg version "v$version" --arg version_no_v "$version" '.[] | select(.tag_name == $version or .tag_name == $version_no_v)')
-    
+    local releases release_data
+    if ! releases=$(fetch_releases); then
+        error "Could not reach the GitHub API — check your network and retry"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    release_data=$(echo "$releases" | jq --arg version "v$version" --arg version_no_v "$version" '.[] | select(.tag_name == $version or .tag_name == $version_no_v)')
+
     if [[ -z "$release_data" || "$release_data" == "null" ]]; then
         error "Release version $version not found"
         rm -rf "$temp_dir"
         return 1
     fi
-    
-    if [[ "$migration_type" == "light" ]]; then
-        # Light migration
-        local migration_download_url
-        migration_download_url=$(echo "$release_data" | jq -r --arg filename "migrate_to_${version}_light.py" '.assets[] | select(.name == $filename) | .browser_download_url')
-        
-        if [[ -z "$migration_download_url" || "$migration_download_url" == "null" ]]; then
-            error "Light migration file migrate_to_${version}_light.py not found for version $version"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        log "📥 Downloading light migration file..."
-        local migration_file="$temp_dir/migrate_to_${version}_light.py"
-        if ! curl -L -s "$migration_download_url" -o "$migration_file"; then
-            error "Failed to download light migration file"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        # Showing the migration content to the user
-        if ! show_migration_preview "$migration_file" "$version"; then
-            warn "Migration cancelled by user"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        log "🔄 Executing light migration to version $version..."
-        
-        # Performing migration
-        if MEOWRCH_UPDATE_RUNNER=1 python3 "$migration_file"; then
-            :
-        else
-            error "Light migration to version $version failed"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-    else
-        # Full migration
-        local migration_download_url
-        migration_download_url=$(echo "$release_data" | jq -r --arg filename "migrate_to_$version.py" '.assets[] | select(.name == $filename) | .browser_download_url')
-        
-        if [[ -z "$migration_download_url" || "$migration_download_url" == "null" ]]; then
-            log "📝 Migration file migrate_to_$version.py not found for version $version"
-            log "⏭️ Skipping this version (version NOT updated)"
-            rm -rf "$temp_dir"
-            return 0
-        fi
-        
-        log "✅ Found full migration file for version $version"
-        
-        # Getting the TAR.GZ URL of the release archive
-        local tarball_url
-        tarball_url=$(echo "$release_data" | jq -r '.tarball_url')
-        
-        if [[ -z "$tarball_url" || "$tarball_url" == "null" ]]; then
-            error "TAR.GZ archive for version $version not found"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        log "📦 Downloading TAR.GZ archive of release $version..."
-        local tar_file="$temp_dir/release.tar.gz"
-        
-        # Download from the progress bar if supported
-        if [[ -t 2 ]]; then
-            if ! curl -L --progress-bar "$tarball_url" -o "$tar_file"; then
-                error "Failed to download TAR.GZ archive of release"
-                rm -rf "$temp_dir"
-                return 1
-            fi
-        else
-            if ! curl -L -s "$tarball_url" -o "$tar_file"; then
-                error "Failed to download TAR.GZ archive of release"
-                rm -rf "$temp_dir"
-                return 1
-            fi
-        fi
-        
-        log "📂 Extracting archive..."
-        if ! tar -xzf "$tar_file" -C "$temp_dir"; then
-            error "Failed to extract TAR.GZ archive"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        # Find the extracted folder
-        local extracted_dir
-        extracted_dir=$(find "$temp_dir" -maxdepth 1 -type d -name "*meowrch*" ! -path "$temp_dir" | head -n1)
-        
-        if [[ -z "$extracted_dir" ]]; then
-            error "Failed to find extracted release folder"
-            ls -la "$temp_dir" >&2
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        log "🔄 Found extracted folder: $(basename "$extracted_dir")"
-        mv "$extracted_dir" "$temp_dir/meowrch"
-        
-        log "📥 Downloading migration file..."
-        local migration_file="$temp_dir/meowrch/migrate_to_$version.py"
-        if ! curl -L -s "$migration_download_url" -o "$migration_file"; then
-            error "Failed to download migration file"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        # Showing the migration content to the user
-        if ! show_migration_preview "$migration_file" "$version"; then
-            warn "Migration cancelled by user"
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        log "🔄 Executing full migration to version $version..."
-        
-        # Go to the release folder to perform the migration
-        cd "$temp_dir/meowrch" || {
-            error "Failed to change to release folder"
-            rm -rf "$temp_dir"
-            return 1
-        }
-        
-        # Performing the migration
-        if MEOWRCH_UPDATE_RUNNER=1 python3 "migrate_to_$version.py"; then
-            :
-        else
-            error "Full migration to version $version failed"
-            cd - > /dev/null
-            rm -rf "$temp_dir"
-            return 1
-        fi
-        
-        # Return to the original directory
-        cd - > /dev/null
+
+    local kind
+    kind=$(migration_kind "$version")
+    if [[ "$kind" == "none" ]]; then
+        log "📝 No migration for version $version"
+        log "⏭️ Skipping this version (version NOT updated)"
+        rm -rf "$temp_dir"
+        return 0
     fi
-    
+
+    local migration_file="" run_dir="" filename=""
+    local is_full=0
+
+    case "$kind" in
+        full|repo-full)
+            is_full=1
+            filename="migrate_to_$version.py"
+
+            # Getting the TAR.GZ URL of the release archive
+            local tarball_url
+            tarball_url=$(echo "$release_data" | jq -r '.tarball_url')
+
+            if [[ -z "$tarball_url" || "$tarball_url" == "null" ]]; then
+                error "TAR.GZ archive for version $version not found"
+                rm -rf "$temp_dir"
+                return 1
+            fi
+
+            log "📦 Downloading TAR.GZ archive of release $version..."
+            local tar_file="$temp_dir/release.tar.gz"
+
+            # Download from the progress bar if supported
+            if [[ -t 2 ]]; then
+                if ! curl -fL --progress-bar --retry 3 --connect-timeout 15 "$tarball_url" -o "$tar_file"; then
+                    error "Failed to download TAR.GZ archive of release"
+                    rm -rf "$temp_dir"
+                    return 1
+                fi
+            else
+                if ! curl -fL -s --retry 3 --connect-timeout 15 "$tarball_url" -o "$tar_file"; then
+                    error "Failed to download TAR.GZ archive of release"
+                    rm -rf "$temp_dir"
+                    return 1
+                fi
+            fi
+
+            log "📂 Extracting archive..."
+            if ! tar -xzf "$tar_file" -C "$temp_dir"; then
+                error "Failed to extract TAR.GZ archive"
+                rm -rf "$temp_dir"
+                return 1
+            fi
+
+            # Find the extracted folder
+            local extracted_dir
+            extracted_dir=$(find "$temp_dir" -maxdepth 1 -type d -name "*meowrch*" ! -path "$temp_dir" | head -n1)
+
+            if [[ -z "$extracted_dir" ]]; then
+                error "Failed to find extracted release folder"
+                ls -la "$temp_dir" >&2
+                rm -rf "$temp_dir"
+                return 1
+            fi
+
+            log "🔄 Found extracted folder: $(basename "$extracted_dir")"
+            mv "$extracted_dir" "$temp_dir/meowrch"
+            run_dir="$temp_dir/meowrch"
+            migration_file="$run_dir/$filename"
+            ;;
+        *)
+            filename="migrate_to_${version}_light.py"
+            migration_file="$temp_dir/$filename"
+            ;;
+    esac
+
+    if ! download_migration "$version" "$kind" "$release_data" "$migration_file"; then
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    # Showing the migration content to the user
+    if ! show_migration_preview "$migration_file" "$version"; then
+        warn "Migration cancelled by user"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    # Both kinds rewrite files under ~/.config, so back it up before running.
+    if ! create_pre_migration_backup "$version"; then
+        error "Refusing to run a migration without a backup."
+        error "Free some disk space, or set MEOWRCH_SKIP_BACKUP=1 to override."
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    log "🔄 Executing $migration_type migration to version $version..."
+
+    local migrated=1
+    if [[ $is_full -eq 1 ]]; then
+        # Full migrations expect the release tree as their working directory.
+        (
+            cd "$run_dir" && MEOWRCH_UPDATE_RUNNER=1 python3 "$filename"
+        ) || migrated=0
+    else
+        MEOWRCH_UPDATE_RUNNER=1 python3 "$migration_file" || migrated=0
+    fi
+
+    if [[ $migrated -ne 1 ]]; then
+        error "$migration_type migration to version $version failed"
+        if [[ -n "$PRE_MIGRATION_BACKUP" ]]; then
+            error "Restore point from before the migration: $PRE_MIGRATION_BACKUP"
+        fi
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    if [[ -n "$PRE_MIGRATION_BACKUP" ]]; then
+        log "📦 Pre-migration backup kept at: $PRE_MIGRATION_BACKUP"
+    fi
+
     rm -rf "$temp_dir"
     return 0
 }
-
 
 # Check if notification was shown for version
 is_version_notified() {
@@ -463,7 +726,8 @@ open_update_terminal() {
     
     # Create temporary script for nice terminal output
     local temp_script="/tmp/meowrch-update-terminal-$$"
-    local script_path="$(which update-meowrch 2>/dev/null || echo "/usr/bin/update-meowrch")"
+    local script_path
+    script_path="$(which update-meowrch 2>/dev/null || echo "/usr/bin/update-meowrch")"
     
     # Use current script if not found in PATH
     if [[ "$script_path" == "/usr/bin/update-meowrch" ]] && [[ ! -f "$script_path" ]]; then
@@ -599,7 +863,13 @@ check_update() {
     log "Checking for updates... (current version: $current_version)"
     
     local latest_with_migration
-    latest_with_migration=$(get_latest_version_with_migration)
+    # A missed check (no network yet, GitHub down) is not a failure of the
+    # system: the timer runs again on the next boot. Report it and exit cleanly
+    # instead of leaving a broken unit behind.
+    if ! latest_with_migration=$(get_latest_version_with_migration); then
+        warn "Could not reach the GitHub API — skipping this update check"
+        return 0
+    fi
     
     if [[ -z "$latest_with_migration" ]]; then
         log "✅ No updates available (no versions with migration files)"
@@ -635,14 +905,25 @@ show_status() {
     local current_version
     current_version=$(get_current_version)
     local latest_version
-    latest_version=$(get_latest_version)
-    
+    if ! latest_version=$(get_latest_version); then
+        warn "Could not reach the GitHub API — showing local state only"
+        log "📋 Current version: $current_version"
+        return 1
+    fi
+
     log "📋 Current version: $current_version"
     log "📋 Latest version on GitHub: $latest_version"
     
     # Showing the available migrations
-    local available_versions
-    available_versions=($(get_versions_with_migrations "$current_version"))
+    local -a available_versions=()
+    local available_list
+    if ! available_list=$(get_versions_with_migrations "$current_version"); then
+        warn "Could not reach the GitHub API — showing local state only"
+        return 1
+    fi
+    if [[ -n "$available_list" ]]; then
+        mapfile -t available_versions <<< "$available_list"
+    fi
     
     if [[ ${#available_versions[@]} -gt 0 ]]; then
         log "🔄 Available migrations:"
@@ -652,14 +933,21 @@ show_status() {
             log "   - $version ($migration_type)"
         done
         log "💡 To update use: update-meowrch update [version]"
+    elif version_gt "$latest_version" "$current_version"; then
+        # The release exists but carries no migration asset: `update` would have
+        # nothing to run, so say so plainly instead of claiming we are current.
+        warn "Version $latest_version is published without a migration script"
+        warn "There is nothing for update-meowrch to run — check the release notes"
     else
-        log "✅ You have the latest version with available updates"
+        log "✅ You have the latest version"
     fi
     
     # Showing the update chain to the latest version
-    local update_chain
-    update_chain=($(get_versions_with_migrations "$current_version" "$latest_version"))
-    if [[ ${#update_chain[@]} -gt 0 ]]; then
+    local -a update_chain=()
+    local chain_list
+    if chain_list=$(get_versions_with_migrations "$current_version" "$latest_version") \
+        && [[ -n "$chain_list" ]]; then
+        mapfile -t update_chain <<< "$chain_list"
         local chain="$current_version"
         for version in "${update_chain[@]}"; do
             chain+=" → $version"
@@ -714,12 +1002,23 @@ perform_update() {
     printf '{"pid":%d,"from":"%s","target":"%s","start":"%s"}\n' \
         "$$" "$current_version" "${target_version:-latest}" "$(date -Iseconds)" \
         > "$lock_file"
-    trap "rm -f $lock_file" EXIT
+    # Expand the path now, not when the trap fires: lock_file is local to this
+    # function and is gone by the time the EXIT trap runs.
+    # shellcheck disable=SC2064
+    trap "rm -f '$lock_file'" EXIT
     trap "exit 130" INT TERM
 
-    # Getting all versions with migrations from current to target
-    local versions_to_update
-    versions_to_update=($(get_versions_with_migrations "$current_version" "$target_version"))
+    local -a versions_to_update=()
+    local chain
+    # Network trouble here is a hard stop: without the release list there is no
+    # way to tell "already current" from "cannot reach GitHub".
+    if ! chain=$(get_versions_with_migrations "$current_version" "$target_version"); then
+        error "Could not reach the GitHub API — update aborted"
+        return 1
+    fi
+    if [[ -n "$chain" ]]; then
+        mapfile -t versions_to_update <<< "$chain"
+    fi
     
     if [[ ${#versions_to_update[@]} -eq 0 ]]; then
         if [[ -n "$target_version" ]]; then
@@ -781,6 +1080,7 @@ case "${1:-update}" in
         echo "  check              - Check for updates and show notification if available"
         echo "  status             - Show current version status and available migrations"
         echo "  update [version]   - Update to specific version or latest (chain migrations)"
+        echo "                       Set MEOWRCH_SKIP_BACKUP=1 to skip the pre-migration backup"
         echo "  open-terminal      - Open update in new terminal window"
         echo ""
         echo "Examples:"
