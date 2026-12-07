@@ -634,10 +634,14 @@ run_migration() {
     if [[ $is_full -eq 1 ]]; then
         # Full migrations expect the release tree as their working directory.
         (
-            cd "$run_dir" && MEOWRCH_UPDATE_RUNNER=1 python3 "$filename"
+            cd "$run_dir" && MEOWRCH_UPDATE_RUNNER=1 \
+                MEOWRCH_UPDATE_BACKUP="$PRE_MIGRATION_BACKUP" MEOWRCH_UPDATE_CONFIRMED=1 \
+                python3 "$filename"
         ) || migrated=0
     else
-        MEOWRCH_UPDATE_RUNNER=1 python3 "$migration_file" || migrated=0
+        MEOWRCH_UPDATE_RUNNER=1 \
+            MEOWRCH_UPDATE_BACKUP="$PRE_MIGRATION_BACKUP" MEOWRCH_UPDATE_CONFIRMED=1 \
+            python3 "$migration_file" || migrated=0
     fi
 
     if [[ $migrated -ne 1 ]]; then
