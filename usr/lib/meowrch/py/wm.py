@@ -24,7 +24,9 @@ def confirm(prompt: str, *, default: bool = False) -> bool:
     try:
         answer = input(f"{prompt} {suffix}: ").strip().lower()
     except EOFError:
-        return default
+        # No terminal attached: never assume consent for something that
+        # installs or removes packages.
+        return False
     if not answer:
         return default
     return answer in ("y", "yes")
@@ -146,7 +148,7 @@ def cmd_add(args: list[str]) -> int:
             "are installed and the WM will start with default settings."
         )
 
-    state = lib.load_state()
+    state = lib.bootstrap_state(manifest)
     state.setdefault("wm", {})[name] = {
         "installed_at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
     }
@@ -288,7 +290,7 @@ def cmd_remove(args: list[str]) -> int:
     else:
         lib.info("Configs left in place.")
 
-    state = lib.load_state()
+    state = lib.bootstrap_state(manifest)
     state.get("wm", {}).pop(name, None)
     lib.write_state(state)
 

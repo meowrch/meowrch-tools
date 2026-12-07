@@ -40,7 +40,14 @@ def state_dir() -> Path:
     override = os.environ.get("MEOWRCH_STATE_DIR")
     if override:
         return Path(override)
-    user = os.environ.get("USER") or os.getenv("LOGNAME") or ""
+    # Prefer the account name from the uid: $USER is caller-controlled and made
+    # the state path reachable by e.g. USER=/etc or a path traversal.
+    try:
+        import pwd
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        user = os.environ.get("USER") or os.getenv("LOGNAME") or ""
     return Path("/usr/local/share/meowrch/users") / user
 
 
@@ -63,6 +70,18 @@ def cache_manifest() -> Path:
     cache_home = os.environ.get("XDG_CACHE_HOME")
     base = Path(cache_home) if cache_home else Path.home() / ".cache"
     return base / "meowrch" / "components.json"
+
+
+def packaged_manifest() -> Path:
+    """Copy shipped inside meowrch-tools.
+
+    This is what keeps `meowrch wm` and `meowrch status` working on a package
+    installed without the Meowrch installer having published the system copy.
+    """
+    override = os.environ.get("MEOWRCH_PACKAGED_MANIFEST")
+    if override:
+        return Path(override)
+    return Path("/usr/share/meowrch-tools/components.json")
 
 
 def installed_version() -> str:
@@ -133,6 +152,11 @@ def load_manifest() -> dict:
     if data:
         return data
 
+    # Shipped with the package: present even when the installer never ran.
+    data = _read_manifest(packaged_manifest())
+    if data:
+        return data
+
     data = _read_manifest(cache_manifest())
     if data:
         return data
@@ -143,7 +167,7 @@ def load_manifest() -> dict:
 
     fail(
         "Cannot find the component manifest.\n"
-        f"Looked in {system_manifest()} and {cache_manifest()}.\n"
+        f"Looked in {system_manifest()}, {packaged_manifest()} and {cache_manifest()}.\n"
         "Reinstall Meowrch, or set MEOWRCH_MANIFEST to a components.json file."
     )
     raise AssertionError("unreachable")
@@ -179,9 +203,42 @@ def load_state() -> dict:
     return data
 
 
+def _state_is_valid() -> bool:
+    """True only when the file exists AND parses with the expected schema.
+
+    `state_is_recorded` used to mean "the file exists", so a truncated or
+    hand-edited file made every installed window manager look absent. The next
+    `wm add` then wrote a state containing only the new component, and a later
+    `wm remove` would delete packages another window manager still needed.
+    """
+    try:
+        data = json.loads(user_state_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("schema") == SCHEMA
+
+
 def state_is_recorded() -> bool:
-    """False when the user predates the state file and we fall back to pacman."""
-    return user_state_file().is_file()
+    """False when there is no usable state file and we fall back to pacman."""
+    return _state_is_valid()
+
+
+def bootstrap_state(manifest: dict) -> dict:
+    """State to start from when writing for the first time.
+
+    Existing installations have no state file. Seeding it from what pacman
+    shows keeps components the user installed earlier instead of forgetting
+    them on the first write.
+    """
+    if _state_is_valid():
+        return load_state()
+
+    seeded = empty_state()
+    for name, spec in manifest["components"].items():
+        primary = spec.get("primary")
+        if primary and is_installed(primary):
+            seeded["wm"][name] = {"installed_at": None, "detected": True}
+    return seeded
 
 
 def write_state(state: dict) -> None:
@@ -241,6 +298,19 @@ def detect_aur_helper() -> str | None:
 
 
 def install_packages(pacman: list[str], aur: list[str]) -> None:
+    # Fail before the first transaction rather than halfway through: a missing
+    # AUR helper discovered after pacman ran leaves the component half-installed
+    # and unrecorded.
+    helper = None
+    if aur:
+        helper = detect_aur_helper()
+        if not helper:
+            fail(
+                f"Cannot install AUR packages ({', '.join(aur)}): "
+                "no AUR helper found. Install yay or paru first.\n"
+                "Nothing has been changed."
+            )
+
     if pacman:
         info(f"Installing pacman packages: {' '.join(pacman)}")
         rc = subprocess.run(
@@ -250,12 +320,6 @@ def install_packages(pacman: list[str], aur: list[str]) -> None:
             fail(f"Failed to install: {', '.join(pacman)}")
 
     if aur:
-        helper = detect_aur_helper()
-        if not helper:
-            fail(
-                f"Cannot install AUR packages ({', '.join(aur)}): "
-                "no AUR helper found. Install yay or paru first."
-            )
         info(f"Installing AUR packages via {helper}: {' '.join(aur)}")
         rc = subprocess.run(
             [helper, "-Sy", "--noconfirm", "--needed", *aur]

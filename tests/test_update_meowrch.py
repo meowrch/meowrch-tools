@@ -148,7 +148,12 @@ def release(tag, assets=()):
     }
 
 
-def run(env, *args, stdin="y\n", extra_env=None, timeout=120):
+# Two confirmations are expected on the migration path: the update itself and
+# the migration preview. EOF is treated as "no", so both must be provided.
+CONSENT = "y\ny\n"
+
+
+def run(env, *args, stdin=CONSENT, extra_env=None, timeout=120):
     """Run update-meowrch with the fixture environment."""
     run_env = dict(env["env"])
     if extra_env:
@@ -291,7 +296,7 @@ def test_migrations_run_in_ascending_order(env, tmp_path):
         (env["tag_root"] / version / "migrations").mkdir(parents=True, exist_ok=True)
         (env["tag_root"] / version / "migrations" / f"migrate_to_{version}_light.py").write_text(body)
 
-    result = run(env, "update")
+    result = run(env, "update", stdin="y\ny\ny\ny\n")
     assert result.returncode == 0, out(result)
     assert order.read_text().split() == ["4.2.0", "4.2.1", "4.3.0"]
     assert env["version_file"].read_text().strip() == "4.3.0"

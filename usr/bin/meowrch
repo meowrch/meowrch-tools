@@ -105,6 +105,13 @@ main() {
     local object="$1"
     shift
 
+    # Object names index files that get sourced, so validate before building the
+    # path: "../../tmp/evil" would otherwise resolve outside $CLI_DIR.
+    if [[ ! "$object" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+        error "Invalid command name: $object"
+        exit 2
+    fi
+
     local alias_words
     alias_words=$(resolve_alias "$object")
     if [[ -n "$alias_words" ]]; then

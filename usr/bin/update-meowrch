@@ -36,6 +36,10 @@ fi
 
 # The old command had subcommands that now live in different objects; keep
 # their meaning instead of passing them through as update arguments.
+#
+# `update-meowrch update 4.3.0` is the documented old form, so the leading
+# "update" is stripped: passing it through would make the target "update",
+# which sorts after every version and silently updates to latest instead.
 case "${1:-}" in
     status)
         # The updater's status lists migrations and the update chain; the newer
@@ -50,6 +54,13 @@ case "${1:-}" in
     open-terminal)
         shift
         exec bash "$meowrch_bin" update open-terminal "$@"
+        ;;
+    update)
+        shift
+        exec bash "$meowrch_bin" update "$@"
+        ;;
+    -h|--help|help)
+        exec bash "$meowrch_bin" help
         ;;
     *)
         exec bash "$meowrch_bin" update "$@"

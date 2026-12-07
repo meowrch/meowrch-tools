@@ -16,7 +16,9 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-MANIFEST = Path("/mnt/work/Work/meowrch/meowrch/misc/components.json")
+# Vendored copy of the real manifest: the suite must run in CI, where the
+# sibling meowrch checkout does not exist.
+MANIFEST = Path(__file__).resolve().parent / "fixtures" / "components.json"
 BIN = REPO / "usr/bin/meowrch"
 CLI_DIR = REPO / "usr/lib/meowrch/cli"
 PY_DIR = REPO / "usr/lib/meowrch/py"
@@ -68,6 +70,7 @@ exit 0
         "MEOWRCH_PY_DIR": str(PY_DIR),
         "MEOWRCH_STATE_DIR": str(state),
         "MEOWRCH_MANIFEST": str(MANIFEST),
+        "MEOWRCH_PACKAGED_MANIFEST": str(MANIFEST),
         "XDG_STATE_HOME": str(home / ".local/state"),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "NO_COLOR": "1",

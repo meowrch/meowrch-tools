@@ -261,12 +261,15 @@ get_all_releases() {
 # Set version
 set_version() {
     local version="$1"
-    sudo mkdir -p "$(dirname "$VERSION_FILE")"
+    # Every step must succeed: the caller advances the chain on exit 0, so a
+    # swallowed sudo failure would report "updated" while the file still held
+    # the old version, and every later run would replay the same migrations.
+    sudo mkdir -p "$(dirname "$VERSION_FILE")" || return 1
     # The file is kept read-only between runs, so clear the write bit before
     # rewriting it instead of relying on `tee` running as root to bypass it.
     sudo chmod u+w "$VERSION_FILE" 2>/dev/null || true
-    echo "$version" | sudo tee "$VERSION_FILE" > /dev/null
-    sudo chmod 444 "$VERSION_FILE"
+    printf '%s\n' "$version" | sudo tee "$VERSION_FILE" > /dev/null || return 1
+    sudo chmod 444 "$VERSION_FILE" || return 1
     log "✅ Version updated to $version"
 }
 
@@ -328,7 +331,9 @@ show_migration_preview() {
     # Ask user about continuing
     while true; do
         echo -ne "${YELLOW}==> Continue with migration execution? [Y/n]: ${NC}" >&2
-        read -r response
+        if ! read -r response; then
+            return 1
+        fi
         case "$response" in
             ""|[Yy]|[Yy][Ee][Ss])
                 return 0
@@ -848,7 +853,9 @@ notify_user() {
 
 check_update() {
     local current_version
-    current_version=$(get_current_version)
+    if ! current_version=$(get_current_version); then
+        return 1
+    fi
     
     log "Checking for updates... (current version: $current_version)"
     
@@ -893,7 +900,9 @@ check_update() {
 # Show current version status
 show_status() {
     local current_version
-    current_version=$(get_current_version)
+    if ! current_version=$(get_current_version); then
+        return 1
+    fi
     local latest_version
     if ! latest_version=$(get_latest_version); then
         warn "Could not reach the GitHub API — showing local state only"
@@ -956,7 +965,10 @@ perform_update() {
 
     while true; do
         echo -ne "${YELLOW}==> Are you sure you want to update? [Y/n]: ${NC}" >&2
-        read -r response
+        if ! read -r response; then
+            echo -e "${RED}No input available; update cancelled${NC}" >&2
+            return 1
+        fi
         case "$response" in
             ""|[Yy]|[Yy][Ee][Ss])
                 break
@@ -974,7 +986,9 @@ perform_update() {
     local target_version="${1:-}"  # Optional target version
     
     local current_version
-    current_version=$(get_current_version)
+    if ! current_version=$(get_current_version); then
+        return 1
+    fi
 
     # Lock file management
     local lock_file="/tmp/meowrch-update.lock"
@@ -1044,7 +1058,10 @@ perform_update() {
             return 1
         fi
 
-        set_version "$version"
+        if ! set_version "$version"; then
+            error "Could not record version $version; stopping here so the next run retries it"
+            return 1
+        fi
         current_version="$version"
     done
 }
@@ -1075,7 +1092,18 @@ meowrch_update_update() {
         check)          check_update ;;
         status)         show_status ;;
         open-terminal)  open_update_terminal ;;
-        *)              perform_update "$target" ;;
+        -h|--help|help) meowrch_update_usage; return 0 ;;
+        *)
+            # Anything else must look like a version. Passing an arbitrary word
+            # through would leave the chain unbounded, because every version
+            # sorts below a non-numeric string.
+            if [[ ! "$target" =~ ^v?[0-9]+(\.[0-9]+)*$ ]]; then
+                error "Not a Meowrch version: $target"
+                meowrch_update_usage >&2
+                return 2
+            fi
+            perform_update "${target#v}"
+            ;;
     esac
 }
 
