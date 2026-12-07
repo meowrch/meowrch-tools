@@ -31,7 +31,10 @@ package() {
     chmod +x "$pkgdir/usr/bin/"*
     chmod +x "$pkgdir/usr/bin/core/"*
     chmod +x "$pkgdir/usr/bin/wrappers/"*
-    chmod +x "$pkgdir/usr/bin/gaming/"*
+    chmod +x "$pkgdir/usr/bin/gaming/"
+    # meowrch CLI objects (sourced, but keep them readable and consistent)
+    chmod +x "$pkgdir/usr/lib/meowrch/cli/"*
+    find "$pkgdir/usr/lib/meowrch/py" -name '*.py' -exec chmod 644 {} +
     
     # Units and data files must not be executable
     chmod 644 "$pkgdir/usr/lib/systemd/system/"*

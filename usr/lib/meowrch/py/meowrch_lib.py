@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Shared helpers for the `meowrch` command.
+
+The dispatcher is bash (it has to run before Python is a safe assumption and
+on a system whose Python may be mid-upgrade), and every subcommand sources
+this file. Keeping the model in one place means `wm add` and `wm remove`
+cannot disagree about what a component owns.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA = 1
+DEFAULT_REPO = "meowrch/meowrch"
+
+
+def info(message: str) -> None:
+    print(f"[INFO] {message}")
+
+
+def warn(message: str) -> None:
+    print(f"[WARN] {message}", file=sys.stderr)
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(f"[ERROR] {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Locations
+# ──────────────────────────────────────────────────────────────────────────────
+
+def state_dir() -> Path:
+    override = os.environ.get("MEOWRCH_STATE_DIR")
+    if override:
+        return Path(override)
+    user = os.environ.get("USER") or os.getenv("LOGNAME") or ""
+    return Path("/usr/local/share/meowrch/users") / user
+
+
+def version_file() -> Path:
+    return state_dir() / "version"
+
+
+def user_state_file() -> Path:
+    return state_dir() / "components.json"
+
+
+def system_manifest() -> Path:
+    override = os.environ.get("MEOWRCH_MANIFEST")
+    if override:
+        return Path(override)
+    return Path("/usr/local/share/meowrch/components.json")
+
+
+def cache_manifest() -> Path:
+    cache_home = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache_home) if cache_home else Path.home() / ".cache"
+    return base / "meowrch" / "components.json"
+
+
+def installed_version() -> str:
+    try:
+        return version_file().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Manifest
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _read_manifest(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("components"), dict):
+        return None
+    return data
+
+
+def _fetch_manifest(version: str) -> dict | None:
+    """Pull the manifest that shipped with *version* and cache it."""
+    if not version:
+        return None
+    repo = os.environ.get("MEOWRCH_REPO", DEFAULT_REPO)
+    raw_base = os.environ.get(
+        "MEOWRCH_RAW_BASE_URL",
+        "https://raw.githubusercontent.com/meowrch/meowrch/refs/tags",
+    )
+    for tag in (version, f"v{version}"):
+        url = f"{raw_base}/{tag}/misc/components.json"
+        try:
+            proc = subprocess.run(
+                ["curl", "-fsSL", "--max-time", "30", url],
+                capture_output=True, text=True,
+            )
+        except FileNotFoundError:
+            return None
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("components"), dict):
+            continue
+        target = cache_manifest()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(proc.stdout, encoding="utf-8")
+        except OSError:
+            pass
+        return data
+    return None
+
+
+def load_manifest() -> dict:
+    """System copy first, then the per-version cache, then the release tag.
+
+    The system copy is written by the installer. Older installations have none,
+    so the tag of the installed version is the fallback — that keeps `meowrch
+    wm add` working on a 4.2 machine whose manifest was never published.
+    """
+    data = _read_manifest(system_manifest())
+    if data:
+        return data
+
+    data = _read_manifest(cache_manifest())
+    if data:
+        return data
+
+    data = _fetch_manifest(installed_version())
+    if data:
+        return data
+
+    fail(
+        "Cannot find the component manifest.\n"
+        f"Looked in {system_manifest()} and {cache_manifest()}.\n"
+        "Reinstall Meowrch, or set MEOWRCH_MANIFEST to a components.json file."
+    )
+    raise AssertionError("unreachable")
+
+
+def component(manifest: dict, name: str) -> dict:
+    components = manifest["components"]
+    if name not in components:
+        fail(
+            f"Unknown window manager: {name}\n"
+            f"Available: {', '.join(sorted(components))}"
+        )
+    return components[name]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# User state
+# ──────────────────────────────────────────────────────────────────────────────
+
+def empty_state() -> dict:
+    return {"schema": SCHEMA, "wm": {}}
+
+
+def load_state() -> dict:
+    try:
+        data = json.loads(user_state_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty_state()
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        return empty_state()
+    if not isinstance(data.get("wm"), dict):
+        data["wm"] = {}
+    return data
+
+
+def state_is_recorded() -> bool:
+    """False when the user predates the state file and we fall back to pacman."""
+    return user_state_file().is_file()
+
+
+def write_state(state: dict) -> None:
+    """Write with sudo: the state directory is root-owned like the version file."""
+    path = user_state_file()
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    if os.access(path.parent, os.W_OK):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        return
+
+    subprocess.run(["sudo", "mkdir", "-p", str(path.parent)], check=True)
+    subprocess.run(
+        ["sudo", "tee", str(path)],
+        input=payload.encode(),
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+    subprocess.run(["sudo", "chmod", "644", str(path)], check=True)
+
+
+def installed_components(manifest: dict) -> list[str]:
+    """Window managers the user has, from state when available and pacman otherwise.
+
+    Detection uses each component's *primary* package, not any of its packages:
+    Hyprland and Niri share fourteen of them (waybar, hyprlock, awww, uwsm ...),
+    so "any package present" would report both installed as soon as either is.
+    """
+    if state_is_recorded():
+        return sorted(load_state().get("wm", {}))
+
+    found = []
+    for name, spec in manifest["components"].items():
+        primary = spec.get("primary") or (spec.get("pacman") or [None])[0]
+        if primary and is_installed(primary):
+            found.append(name)
+    return sorted(found)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Packages
+# ──────────────────────────────────────────────────────────────────────────────
+
+def is_installed(package: str) -> bool:
+    return subprocess.run(
+        ["pacman", "-Q", package], capture_output=True
+    ).returncode == 0
+
+
+def detect_aur_helper() -> str | None:
+    for helper in ("yay", "paru"):
+        if subprocess.run(
+            ["bash", "-lc", f"command -v {helper}"], capture_output=True
+        ).returncode == 0:
+            return helper
+    return None
+
+
+def install_packages(pacman: list[str], aur: list[str]) -> None:
+    if pacman:
+        info(f"Installing pacman packages: {' '.join(pacman)}")
+        rc = subprocess.run(
+            ["sudo", "pacman", "-Sy", "--noconfirm", "--needed", *pacman]
+        ).returncode
+        if rc != 0:
+            fail(f"Failed to install: {', '.join(pacman)}")
+
+    if aur:
+        helper = detect_aur_helper()
+        if not helper:
+            fail(
+                f"Cannot install AUR packages ({', '.join(aur)}): "
+                "no AUR helper found. Install yay or paru first."
+            )
+        info(f"Installing AUR packages via {helper}: {' '.join(aur)}")
+        rc = subprocess.run(
+            [helper, "-Sy", "--noconfirm", "--needed", *aur]
+        ).returncode
+        if rc != 0:
+            fail(f"Failed to install AUR packages: {', '.join(aur)}")
+
+
+def remove_packages(packages: list[str]) -> None:
+    if not packages:
+        return
+    info(f"Removing packages: {' '.join(packages)}")
+    rc = subprocess.run(
+        ["sudo", "pacman", "-Rns", "--noconfirm", *packages]
+    ).returncode
+    if rc != 0:
+        fail(f"Failed to remove: {', '.join(packages)}")
+
+
+def packages_owned_by_others(manifest: dict, name: str, installed: list[str]) -> set[str]:
+    """Packages another installed component still needs.
+
+    Without this, removing hyprland while niri is installed would rip out
+    waybar, hyprlock, awww and eleven more packages that niri depends on.
+    """
+    shared: set[str] = set()
+    for other in installed:
+        if other == name:
+            continue
+        spec = manifest["components"].get(other, {})
+        shared.update(spec.get("pacman", []))
+        shared.update(spec.get("aur", []))
+    return shared
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Config files owned by a component
+# ──────────────────────────────────────────────────────────────────────────────
+
+def home_path(relative: str) -> Path:
+    return Path.home() / relative
+
+
+def config_owned_paths(manifest: dict, name: str) -> list[Path]:
+    spec = manifest["components"][name]
+    return [home_path(rel) for rel in spec.get("owns", [])]
+
+
+def paths_needed_by_others(manifest: dict, name: str, installed: list[str]) -> set[Path]:
+    """Files this component owns that another installed component still uses.
+
+    niri locks through Hyprland's hyprlock.conf, so that one file has to survive
+    removing Hyprland. Matching is by prefix: a component needs the exact file,
+    not the whole directory it happens to live in.
+    """
+    protected: set[Path] = set()
+    own = config_owned_paths(manifest, name)
+    for other in installed:
+        if other == name:
+            continue
+        for needed in manifest["components"].get(other, {}).get("needs", []):
+            target = home_path(needed)
+            if any(target == path or target.is_relative_to(path) for path in own):
+                protected.add(target)
+    return protected
+
+
+def removal_plan(
+    manifest: dict, name: str, installed: list[str]
+) -> tuple[list[Path], set[Path]]:
+    """What to delete and what to keep inside it.
+
+    Returns ``(paths, protected)``. A directory stays in *paths* even when a
+    file inside it is protected: the directory is removed except for those
+    files, rather than being spared wholesale.
+    """
+    own = config_owned_paths(manifest, name)
+    protected = paths_needed_by_others(manifest, name, installed)
+    return own, protected
+
+
+def iter_deletable(path: Path, protected: set[Path]) -> list[Path]:
+    """Files under *path* that are not protected, deepest first.
+
+    Changing a directory's contents means walking it: ``rmtree`` would take the
+    protected files with it.
+    """
+    if path.is_file() or path.is_symlink():
+        return [] if path in protected else [path]
+
+    victims: list[Path] = []
+    for child in sorted(path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if child in protected:
+            continue
+        # Keep any directory that still contains a protected file at any depth.
+        if any(keep.is_relative_to(child) for keep in protected):
+            continue
+        victims.append(child)
+    return victims
+
+
+def protected_descendants(path: Path, protected: set[Path]) -> set[Path]:
+    return {keep for keep in protected if keep == path or keep.is_relative_to(path)}

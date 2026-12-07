@@ -1,0 +1,149 @@
+#!/bin/bash
+#
+# meowrch — command line for the Meowrch distribution.
+#
+# Shape: meowrch <object> <action> [args], plus a few single-word commands.
+# Objects are files in $MEOWRCH_CLI_DIR/<object>.sh and are sourced on demand,
+# so adding a new set of commands means adding one file, not editing this one.
+#
+# Exit codes: 0 success, 1 failure, 2 usage error, 130 interrupted.
+
+set -uo pipefail
+
+# Resolve the helper directories relative to this file, so a checkout and an
+# installed package behave the same: usr/bin/meowrch sits next to usr/lib.
+_self_dir=$(dirname "$(readlink -f -- "$0")")
+_repo_lib="$_self_dir/../lib/meowrch"
+
+readonly CLI_DIR="${MEOWRCH_CLI_DIR:-$(_repo_lib="$_repo_lib"; if [[ -d "$_repo_lib/cli" ]]; then echo "$_repo_lib/cli"; else echo /usr/lib/meowrch/cli; fi)}"
+# Sourced objects read these, so they have to be exported, not just set.
+export CLI_DIR
+export PY_DIR="${MEOWRCH_PY_DIR:-$(_repo_lib="$_repo_lib"; if [[ -d "$_repo_lib/py" ]]; then echo "$_repo_lib/py"; else echo /usr/lib/meowrch/py; fi)}"
+
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+log()   { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
+error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+
+usage() {
+    cat <<'EOF'
+meowrch — Meowrch system command line
+
+Usage: meowrch <object> <action> [args]
+       meowrch <command>
+
+Objects:
+  wm list              List window managers and their state
+  wm add <name>        Install a window manager (bspwm, hyprland, niri)
+  wm remove <name>     Remove a window manager and its packages
+
+Commands:
+  update [version]     Update Meowrch to the latest release, or to <version>
+  status               Show the installed version, components and updates
+  help                 Show this help
+
+Environment:
+  MEOWRCH_SKIP_BACKUP=1   Skip the snapshot taken before an update
+
+Examples:
+  meowrch wm add niri
+  meowrch wm remove bspwm
+  meowrch update
+  meowrch update 4.2.0
+
+Exit codes: 0 success, 1 failure, 2 usage error.
+EOF
+}
+
+list_objects() {
+    local files=("$CLI_DIR"/*.sh)
+    local name
+    for file in "${files[@]}"; do
+        [[ -e "$file" ]] || continue
+        name=$(basename "$file" .sh)
+        printf '  %s\n' "$name"
+    done
+}
+
+# Single-word commands that are shorthand for an object action.
+resolve_alias() {
+    case "$1" in
+        update) echo "update update" ;;
+        status) echo "status status" ;;
+        *) echo "" ;;
+    esac
+}
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage
+        exit 2
+    fi
+
+    case "$1" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        --version|-V)
+            # Honour MEOWRCH_STATE_DIR like every other path in this CLI, so the
+            # flag works on alternative layouts and in tests.
+            local state_dir="${MEOWRCH_STATE_DIR:-/usr/local/share/meowrch/users/$(whoami)}"
+            if [[ -r "$state_dir/version" ]]; then
+                cat "$state_dir/version"
+            else
+                echo "unknown"
+            fi
+            exit 0
+            ;;
+    esac
+
+    local object="$1"
+    shift
+
+    local alias_words
+    alias_words=$(resolve_alias "$object")
+    if [[ -n "$alias_words" ]]; then
+        # Single-word form: the object is also the action.
+        set -- "${alias_words#* }" "$@"
+        object="${alias_words%% *}"
+    fi
+
+    local file="$CLI_DIR/$object.sh"
+    if [[ ! -f "$file" ]]; then
+        error "Unknown command: $object"
+        warn "Available objects:"
+        list_objects >&2
+        warn "Single-word commands: update, status, help"
+        exit 2
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        error "Missing action for '$object'"
+        exit 2
+    fi
+
+    # shellcheck source=/dev/null
+    source "$file"
+
+    local action="$1"
+    shift
+
+    if ! declare -F "meowrch_${object}_${action}" > /dev/null; then
+        error "Unknown action for '$object': $action"
+        if declare -F "meowrch_${object}_usage" > /dev/null; then
+            "meowrch_${object}_usage" >&2
+        else
+            warn "See: meowrch help"
+        fi
+        exit 2
+    fi
+
+    "meowrch_${object}_${action}" "$@"
+}
+
+main "$@"

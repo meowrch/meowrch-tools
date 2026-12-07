@@ -27,7 +27,10 @@ jobs:
           sudo apt-get install -y -qq jq curl zstd tar
 
       - name: Shell syntax
-        run: bash -n usr/bin/update-meowrch
+        run: |
+          bash -n usr/bin/meowrch
+          bash -n usr/bin/update-meowrch
+          for f in usr/lib/meowrch/cli/*.sh; do bash -n "$f"; done
 
       - name: Run tests
         run: python3 -m pytest tests/ -v
@@ -42,4 +45,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck
           # Only the scripts this package owns and that carry real logic.
-          shellcheck -S warning usr/bin/update-meowrch usr/bin/meowrch-update-checker-wrapper
+          shellcheck -S warning \
+            usr/bin/meowrch \
+            usr/bin/update-meowrch \
+            usr/bin/meowrch-update-checker-wrapper \
+            usr/lib/meowrch/cli/*.sh
