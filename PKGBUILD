@@ -6,7 +6,7 @@ pkgdesc="Performance optimization tools and scripts for Meowrch distribution"
 arch=('any')
 url="https://github.com/meowrch/meowrch-tools"
 license=('MIT')
-depends=('bash' 'systemd' 'coreutils' 'curl' 'jq' 'tar' 'python3')
+depends=('bash' 'systemd' 'coreutils' 'curl' 'git' 'jq' 'tar' 'python3')
 optdepends=('nvidia-utils: for NVIDIA GPU optimizations'
             'gamemode: for gaming optimizations'
             'mangohud: for gaming performance monitoring'

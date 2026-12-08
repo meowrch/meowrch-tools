@@ -38,7 +38,7 @@ Usage: meowrch <object> <action> [args]
 
 Objects:
   wm list              List window managers and their state
-  wm add <name>        Install a window manager (bspwm, hyprland, niri)
+  wm add <name>        Install a window manager and its Meowrch configs (bspwm, hyprland, niri)
   wm remove <name>     Remove a window manager and its packages
 
 Commands:

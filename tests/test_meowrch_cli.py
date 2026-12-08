@@ -19,13 +19,65 @@ REPO = Path(__file__).resolve().parent.parent
 # Vendored copy of the real manifest: the suite must run in CI, where the
 # sibling meowrch checkout does not exist.
 MANIFEST = Path(__file__).resolve().parent / "fixtures" / "components.json"
+RELEASE_PACKAGES = json.loads(MANIFEST.read_text())["components"]
 BIN = REPO / "usr/bin/meowrch"
 CLI_DIR = REPO / "usr/lib/meowrch/cli"
 PY_DIR = REPO / "usr/lib/meowrch/py"
 
 
+@pytest.fixture(scope="session")
+def release_repo(tmp_path_factory):
+    root = tmp_path_factory.mktemp("meowrch-releases")
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "--quiet", "--initial-branch=main")
+    git("config", "user.name", "Meowrch test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "uploadpack.allowFilter", "true")
+    legacy = root / "Builder/packages.py"
+    legacy.parent.mkdir()
+    legacy.write_text('''BASE = Packages(
+    pacman=DistributionPackages(hyprland_packages=["hyprland", "waybar"], bspwm_packages=["bspwm", "polybar"]),
+    aur=DistributionPackages(hyprland_packages=["mewline", "legacy-hypr-tool"], bspwm_packages=[]),
+)
+''')
+    for version, tag, entries in (
+        ("4.1.1", "4.1.1", {"hypr/hyprland.lua": "old Hyprland\n", "bspwm/bspwmrc": "old BSPWM\n"}),
+        ("4.2.0", "v4.2.0", {"hypr/hyprland.lua": "4.2 Hyprland\n", "bspwm/bspwmrc": "4.2 BSPWM\n", "niri/config.kdl": "4.2 Niri\n"}),
+        ("4.3.0", None, {"niri/config.kdl": "main is not a release\n"}),
+    ):
+        (root / "VERSION").write_text(version + "\n")
+        for path, contents in entries.items():
+            target = root / "home/.config" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents)
+        (root / "home/.config/bspwm/bspwmrc").chmod(0o755)
+        if version == "4.2.0":
+            for path, contents in {
+                "home/.config/niri/default/binds.kdl": "4.2 bindings\n",
+                "home/.config/niri/userprefs.kdl": "4.2 userprefs\n",
+                "home/.config/hypr/hyprlock.conf": "shared lock screen\n",
+                "home/.config/hypr/hyprlock.conf.pawlette": "lock {{color_primary}}\n",
+                "home/.config/waybar/config.jsonc": "4.2 Waybar\n",
+                "home/.config/waybar/config.jsonc.pawlette": "4.2 Waybar {{color_primary}}\n",
+                "home/.config/betterlockscreen/betterlockscreenrc": "4.2 betterlockscreen\n",
+                "home/.config/polybar/launch.sh": "#!/bin/sh\n",
+                "misc/components.json": MANIFEST.read_text(),
+            }.items():
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(contents)
+        git("add", ".")
+        git("commit", "--quiet", "-m", version)
+        if tag:
+            git("tag", "-a", tag, "-m", version)
+    return root.as_uri()
+
+
 @pytest.fixture()
-def env(tmp_path):
+def env(tmp_path, release_repo):
     """A throwaway HOME, state dir and shims; returns (env, paths, log)."""
     home = tmp_path / "home"
     home.mkdir()
@@ -54,6 +106,8 @@ case "$1" in
   -Q)
     grep -qx "$2" {installed} && {{ echo "$2 1.0-1"; exit 0; }}
     exit 1 ;;
+  -S|-Sy)
+    exit "${{TEST_PACMAN_INSTALL_STATUS:-0}}" ;;
   -Rs|-Rns|-Rn)
     exit 0 ;;
 esac
@@ -71,11 +125,15 @@ exit 0
         "MEOWRCH_STATE_DIR": str(state),
         "MEOWRCH_MANIFEST": str(MANIFEST),
         "MEOWRCH_PACKAGED_MANIFEST": str(MANIFEST),
+        "MEOWRCH_CONFIG_REPO_URL": release_repo,
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
+    run_env.pop("SUDO_USER", None)
     paths = {"home": home, "state": state, "calls": calls, "installed": installed, "bindir": bindir}
     return run_env, paths
 
@@ -199,12 +257,27 @@ def test_wm_list_prefers_recorded_state(env):
 # wm add
 # ──────────────────────────────────────────────────────────────────────────────
 
-def test_wm_add_refuses_when_already_installed(env):
-    write_state(env, ["niri"])
+def test_wm_add_repairs_configs_even_if_session_is_already_installed(env):
+    write_state(env, ["bspwm", "niri"])
+    set_installed(env, RELEASE_PACKAGES["niri"]["pacman"])
+    state_path = env[1]["state"] / "components.json"
+    before = json.loads(state_path.read_text())
+    config = env[1]["home"] / ".config/niri"
+    config.mkdir(parents=True)
+    (config / "config.kdl").write_text("my layout\n")
+    (config / "userprefs.kdl").write_text("my keybindings\n")
+    (config / "userprefs.kdl").chmod(0o600)
     result = run(env, "wm", "add", "niri", stdin="y\n")
-    assert result.returncode == 0
-    assert "already installed" in out(result)
+    assert result.returncode == 0, out(result)
+    assert (config / "config.kdl").read_text() == "my layout\n"
+    assert (config / "userprefs.kdl").read_text() == "my keybindings\n"
+    assert (config / "userprefs.kdl").stat().st_mode & 0o777 == 0o600
+    assert (config / "default/binds.kdl").read_text() == "4.2 bindings\n"
+    assert "existing entry point" in out(result)
+    assert json.loads(state_path.read_text()) == before
     assert not [c for c in calls(env) if c.startswith("sudo pacman")]
+    again = run(env, "wm", "add", "niri")
+    assert again.returncode == 0 and "no configs are missing" in out(again)
 
 
 def test_wm_add_installs_missing_packages(env):
@@ -212,13 +285,26 @@ def test_wm_add_installs_missing_packages(env):
     set_installed(env, ["hyprland", "waybar"])
     result = run(env, "wm", "add", "niri", stdin="y\n")
     assert result.returncode == 0, out(result)
-    install_calls = [c for c in calls(env) if c.startswith("sudo pacman -Sy")]
+    install_calls = [c for c in calls(env) if c.startswith("sudo pacman -S ")]
     assert install_calls, calls(env)
     install = " ".join(install_calls)
     assert "niri" in install
     assert "xwayland-satellite" in install
     # Packages already present are not requested again.
     assert "waybar" not in install
+
+
+def test_wm_add_installs_configs_from_the_users_release(env):
+    write_state(env, ["hyprland"])
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 0, out(result)
+    config = env[1]["home"] / ".config"
+    assert (config / "niri/config.kdl").read_text() == "4.2 Niri\n"
+    assert (config / "niri/default/binds.kdl").read_text() == "4.2 bindings\n"
+    assert (config / "hypr/hyprlock.conf").read_text() == "shared lock screen\n"
+    assert (config / "waybar/config.jsonc").read_text() == "4.2 Waybar\n"
+    assert not (config / "hypr/hyprland.lua").exists()
+    assert not (config / "bspwm").exists()
 
 
 def test_wm_add_records_state(env):
@@ -230,11 +316,135 @@ def test_wm_add_records_state(env):
     assert "hyprland" in data["wm"]
 
 
+@pytest.mark.parametrize(("name", "extra", "entrypoint"), [
+    ("bspwm", "polybar/launch.sh", "bspwm/bspwmrc"),
+    ("hyprland", "waybar/config.jsonc", "hypr/hyprland.lua"),
+])
+def test_wm_add_installs_other_sessions_without_touching_niri(env, name, extra, entrypoint):
+    write_state(env, ["niri"])
+    result = run(env, "wm", "add", name, stdin="y\n")
+    assert result.returncode == 0, out(result)
+    config = env[1]["home"] / ".config"
+    assert (config / entrypoint).is_file()
+    assert (config / extra).is_file()
+    if name == "bspwm":
+        assert os.access(config / extra, os.X_OK)
+        assert os.access(config / entrypoint, os.X_OK)
+    assert not (config / "niri").exists()
+
+
+def test_wm_add_uses_legacy_tag_and_legacy_packages(env):
+    (env[1]["state"] / "version").write_text("4.1.1\n")
+    result = run(env, "wm", "add", "hyprland", stdin="y\n")
+    assert result.returncode == 0, out(result)
+    assert (env[1]["home"] / ".config/hypr/hyprland.lua").read_text() == "old Hyprland\n"
+    assert any(c.startswith("yay -S ") and "mewline" in c.split() for c in calls(env)), calls(env)
+    assert not any("mewline-qs" in c.split() for c in calls(env))
+
+
+def test_wm_add_does_not_add_a_template_that_would_overwrite_a_custom_config(env):
+    config = env[1]["home"] / ".config/waybar/config.jsonc"
+    config.parent.mkdir(parents=True)
+    config.write_text("user Waybar\n")
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 0, out(result)
+    assert config.read_text() == "user Waybar\n"
+    assert not config.with_suffix(".jsonc.pawlette").exists()
+
+
+def test_wm_add_ignores_an_inherited_git_worktree(env, tmp_path):
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    subprocess.run(["git", "-C", str(unrelated), "init", "--quiet"], check=True)
+    before = (unrelated / ".git/config").read_bytes()
+    env[0].update(GIT_DIR=str(unrelated / ".git"), GIT_WORK_TREE=str(unrelated))
+
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+
+    assert result.returncode == 0, out(result)
+    assert (env[1]["home"] / ".config/niri/config.kdl").is_file()
+    assert (unrelated / ".git/config").read_bytes() == before
+    assert not (unrelated / "VERSION").exists()
+
+
+def test_wm_add_rejects_a_broken_entrypoint_without_replacing_it(env):
+    config = env[1]["home"] / ".config/niri/config.kdl"
+    config.parent.mkdir(parents=True)
+    config.symlink_to("missing-config.kdl")
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 1, out(result)
+    assert "config.kdl" in out(result)
+    assert config.readlink() == Path("missing-config.kdl")
+    assert not any(c.startswith("sudo ") for c in calls(env))
+
+
+def test_wm_add_explains_an_unsupported_config_root_before_installing(env, tmp_path):
+    other_root = tmp_path / "custom-config"
+    env[0]["XDG_CONFIG_HOME"] = str(other_root)
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 1, out(result)
+    assert "XDG_CONFIG_HOME" in out(result)
+    assert not other_root.exists()
+    assert not any(c.startswith("sudo ") for c in calls(env))
+
+
+def test_wm_remove_uses_packages_recorded_by_legacy_wm_add(env):
+    (env[1]["state"] / "version").write_text("4.1.1\n")
+    write_state(env, ["bspwm"])
+    added = run(env, "wm", "add", "hyprland", stdin="y\n")
+    assert added.returncode == 0, out(added)
+    removed = run(env, "wm", "remove", "hyprland", stdin="2\ny\n")
+    assert removed.returncode == 0, out(removed)
+    packages = next(c.split() for c in calls(env) if c.startswith("sudo pacman -Rns"))
+    assert "legacy-hypr-tool" in packages
+    assert "mewline" not in packages  # Still needed by BSPWM on this release.
+    assert "grimblast-git" not in packages
+
+
+@pytest.mark.parametrize(("version", "message"), [
+    ("4.3.0", "Cannot fetch Meowrch 4.3.0"),
+    ("../main", "Invalid installed Meowrch version"),
+    ("", "No installed Meowrch version"),
+    ("4.1.1", "does not provide a package list for niri"),
+])
+def test_wm_add_fails_before_mutating_if_release_cannot_supply_configs(env, version, message):
+    (env[1]["state"] / "version").write_text(version + "\n")
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 1, out(result)
+    assert message in out(result)
+    assert not (env[1]["state"] / "components.json").exists()
+    assert not (env[1]["home"] / ".config").exists()
+    assert not any(c.startswith("sudo ") for c in calls(env))
+
+
+def test_wm_add_leaves_configs_and_state_alone_when_package_install_fails(env):
+    env[0]["TEST_PACMAN_INSTALL_STATUS"] = "1"
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 1, out(result)
+    assert "Failed to install" in out(result)
+    assert not (env[1]["home"] / ".config").exists()
+    assert not (env[1]["state"] / "components.json").exists()
+
+
+def test_wm_add_does_not_copy_files_through_a_symlinked_subdirectory(env, tmp_path):
+    config = env[1]["home"] / ".config"
+    config.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (config / "niri").symlink_to(outside, target_is_directory=True)
+    result = run(env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 1, out(result)
+    assert "symlink" in out(result)
+    assert not list(outside.iterdir())
+    assert not any(c.startswith("sudo ") for c in calls(env))
+
+
 def test_wm_add_can_be_declined(env):
     write_state(env, ["hyprland"])
     result = run(env, "wm", "add", "niri", stdin="n\n")
     assert result.returncode == 0
     assert "Cancelled" in out(result)
+    assert not (env[1]["home"] / ".config").exists()
     # Only read-only queries may have run to build the preview.
     mutating = [c for c in calls(env) if c.startswith("sudo ")]
     assert not mutating, mutating

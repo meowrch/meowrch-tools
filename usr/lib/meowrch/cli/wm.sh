@@ -15,7 +15,7 @@ meowrch_wm_usage() {
 Usage: meowrch wm <list|add|remove> [name]
 
   list            Show window managers and whether they are installed
-  add <name>      Install a window manager and its packages
+  add <name>      Install packages and add missing configs for your Meowrch release
   remove <name>   Remove a window manager, asking about its configs
 
 Available window managers: bspwm, hyprland, niri

@@ -11,12 +11,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import meowrch_lib as lib
+import wm_configs
 
 
 def confirm(prompt: str, *, default: bool = False) -> bool:
@@ -103,63 +105,64 @@ def cmd_list(_args: list[str]) -> int:
 # add
 # ──────────────────────────────────────────────────────────────────────────────
 
+def check_config_version(expected: str) -> None:
+    if (lib.state_dir() / ".installing").exists():
+        lib.fail("Meowrch setup is not complete. Finish the installer first.")
+    if lib.installed_version() != expected:
+        lib.fail("The installed Meowrch version changed. Re-run wm add to get the correct configs.")
+
+
 def cmd_add(args: list[str]) -> int:
     if len(args) != 1:
         print("Usage: meowrch wm add <name>", file=sys.stderr)
         return 2
 
+    if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        lib.fail("Run 'meowrch wm add' without sudo so configs go into your own home.")
     manifest = lib.load_manifest()
     name = args[0]
-    spec = lib.component(manifest, name)
-    installed = lib.installed_components(manifest)
+    fallback = lib.component(manifest, name)
+    version = lib.installed_version()
+    check_config_version(version)
+    try:
+        with tempfile.TemporaryDirectory(prefix="meowrch-wm-") as directory:
+            lib.info(f"Preparing configs for {name} from the installed Meowrch release...")
+            plan = wm_configs.prepare(Path(directory), name, version, fallback)
+            spec = plan.spec
+            pacman = spec.get("pacman", [])
+            aur = spec.get("aur", [])
+            missing_pacman = [pkg for pkg in pacman if not lib.is_installed(pkg)]
+            missing_aur = [pkg for pkg in aur if not lib.is_installed(pkg)]
+            if not (missing_pacman or missing_aur or plan.files) and name in lib.installed_components(manifest):
+                lib.info(f"{name} is already installed; no configs are missing.")
+                return 0
 
-    if name in installed:
-        lib.info(f"{name} is already installed.")
-        return 0
+            print(f"\nInstalling {name}: {spec.get('description', fallback['description'])}\n")
+            print(f"  pacman : {', '.join(missing_pacman) or 'already satisfied'}")
+            if aur:
+                print(f"  AUR    : {', '.join(missing_aur) or 'already satisfied'}")
+            print(f"  configs: {len(plan.files)} missing file(s) from {plan.tag} in {plan.root}")
+            print("           Existing files will be kept.\n")
+            if not confirm(f"Install {name}?", default=True):
+                lib.warn("Cancelled.")
+                return 0
 
-    pacman = spec.get("pacman", [])
-    aur = spec.get("aur", [])
-    missing_pacman = [pkg for pkg in pacman if not lib.is_installed(pkg)]
-    missing_aur = [pkg for pkg in aur if not lib.is_installed(pkg)]
+            check_config_version(version)
+            lib.install_packages(missing_pacman, missing_aur)
+            check_config_version(version)
+            added = plan.install()
+            state = lib.bootstrap_state(manifest)
+            entry = state["wm"].get(name)
+            if not isinstance(entry, dict):
+                entry = {"installed_at": datetime.now().astimezone().replace(microsecond=0).isoformat()}
+                state["wm"][name] = entry
+            lib.record_release_packages(entry, version, spec, fallback)
+            lib.write_state(state)
+    except (wm_configs.ConfigError, OSError, ValueError, SyntaxError) as exc:
+        lib.fail(str(exc))
 
-    print(f"\nInstalling {name}: {spec['description']}\n")
-    print(f"  pacman : {', '.join(missing_pacman) if missing_pacman else 'already satisfied'}")
-    if aur:
-        print(f"  AUR    : {', '.join(missing_aur) if missing_aur else 'already satisfied'}")
-    print(f"  configs: {', '.join(spec.get('owns', [])) or 'none'}")
-    if spec.get("needs"):
-        print(f"  shares : {', '.join(spec['needs'])}")
-    print()
-
-    if not confirm(f"Install {name}?", default=True):
-        lib.warn("Cancelled.")
-        return 0
-
-    lib.install_packages(missing_pacman, missing_aur)
-
-    missing_configs = [path for path in lib.config_owned_paths(manifest, name) if not path.exists()]
-    if missing_configs:
-        lib.warn(
-            "These config paths are not on disk: "
-            + ", ".join(str(path) for path in missing_configs)
-        )
-        lib.warn(
-            "Re-run the Meowrch installer to restore them; session packages "
-            "are installed and the WM will start with default settings."
-        )
-
-    state = lib.bootstrap_state(manifest)
-    state.setdefault("wm", {})[name] = {
-        "installed_at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
-    }
-    lib.write_state(state)
-
-    print()
-    lib.info(f"{name} installed.")
-    lib.info(
-        "Log out and pick the session in your display manager. "
-        "Existing configs and userprefs are untouched."
-    )
+    lib.info(f"{name} installed. Added {added} config file(s) from {plan.tag}.")
+    lib.info("Log out and pick the session in your display manager.")
     return 0
 
 
@@ -224,7 +227,7 @@ def cmd_remove(args: list[str]) -> int:
         print("Usage: meowrch wm remove <name>", file=sys.stderr)
         return 2
 
-    manifest = lib.load_manifest()
+    manifest = lib.manifest_with_release_packages(lib.load_manifest())
     name = args[0]
     spec = lib.component(manifest, name)
     installed = lib.installed_components(manifest)
@@ -306,7 +309,7 @@ def main(argv: list[str]) -> int:
         print(
             "Usage: meowrch wm <list|add|remove> [name]\n\n"
             "  list            Show window managers and whether they are installed\n"
-            "  add <name>      Install a window manager and its packages\n"
+            "  add <name>      Install packages and add missing configs for your Meowrch release\n"
             "  remove <name>   Remove a window manager, asking about its configs",
             file=sys.stderr,
         )

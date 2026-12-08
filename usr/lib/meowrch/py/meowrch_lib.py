@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 SCHEMA = 1
 DEFAULT_REPO = "meowrch/meowrch"
@@ -27,7 +30,7 @@ def warn(message: str) -> None:
     print(f"[WARN] {message}", file=sys.stderr)
 
 
-def fail(message: str, code: int = 1) -> None:
+def fail(message: str, code: int = 1) -> NoReturn:
     print(f"[ERROR] {message}", file=sys.stderr)
     raise SystemExit(code)
 
@@ -282,6 +285,38 @@ def installed_components(manifest: dict) -> list[str]:
 # Packages
 # ──────────────────────────────────────────────────────────────────────────────
 
+PACKAGE_NAME = re.compile(r"[a-zA-Z0-9@._+][a-zA-Z0-9@._+-]*")
+PACKAGE_GROUPS = ("pacman", "aur")
+
+
+def valid_package_list(packages: object) -> bool:
+    return isinstance(packages, list) and all(
+        isinstance(name, str) and PACKAGE_NAME.fullmatch(name) for name in packages
+    )
+
+
+def record_release_packages(entry: dict, version: str, spec: dict, fallback: dict) -> None:
+    """Remember deltas from the bundled manifest for offline wm remove."""
+    groups = {key: spec.get(key, []) for key in PACKAGE_GROUPS}
+    if any(groups[key] != fallback.get(key, []) for key in PACKAGE_GROUPS):
+        entry["release_packages"] = {"version": version.removeprefix("v"), **groups}
+    else:
+        entry.pop("release_packages", None)
+
+
+def manifest_with_release_packages(manifest: dict) -> dict:
+    version = installed_version().removeprefix("v")
+    components = manifest["components"].copy()
+    for name, entry in load_state()["wm"].items():
+        if name not in components or not isinstance(entry, dict):
+            continue
+        packages = entry.get("release_packages")
+        if (isinstance(packages, dict) and packages.get("version") == version
+                and all(valid_package_list(packages.get(key)) for key in PACKAGE_GROUPS)):
+            components[name] = {**components[name], **{key: packages[key] for key in PACKAGE_GROUPS}}
+    return {**manifest, "components": components}
+
+
 def is_installed(package: str) -> bool:
     return subprocess.run(
         ["pacman", "-Q", package], capture_output=True
@@ -290,9 +325,7 @@ def is_installed(package: str) -> bool:
 
 def detect_aur_helper() -> str | None:
     for helper in ("yay", "paru"):
-        if subprocess.run(
-            ["bash", "-lc", f"command -v {helper}"], capture_output=True
-        ).returncode == 0:
+        if shutil.which(helper):
             return helper
     return None
 
@@ -314,15 +347,15 @@ def install_packages(pacman: list[str], aur: list[str]) -> None:
     if pacman:
         info(f"Installing pacman packages: {' '.join(pacman)}")
         rc = subprocess.run(
-            ["sudo", "pacman", "-Sy", "--noconfirm", "--needed", *pacman]
+            ["sudo", "pacman", "-S", "--noconfirm", "--needed", *pacman]
         ).returncode
         if rc != 0:
             fail(f"Failed to install: {', '.join(pacman)}")
 
-    if aur:
+    if aur and helper is not None:
         info(f"Installing AUR packages via {helper}: {' '.join(aur)}")
         rc = subprocess.run(
-            [helper, "-Sy", "--noconfirm", "--needed", *aur]
+            [helper, "-S", "--noconfirm", "--needed", *aur]
         ).returncode
         if rc != 0:
             fail(f"Failed to install AUR packages: {', '.join(aur)}")
@@ -352,6 +385,11 @@ def packages_owned_by_others(manifest: dict, name: str, installed: list[str]) ->
         spec = manifest["components"].get(other, {})
         shared.update(spec.get("pacman", []))
         shared.update(spec.get("aur", []))
+    # In 4.1.x the Fabric bar was listed under Hyprland, but BSPWM also
+    # launched it. Do not remove it with Hyprland on those installations.
+    if (name == "hyprland" and "bspwm" in installed
+            and "mewline" in manifest["components"][name].get("aur", [])):
+        shared.add("mewline")
     return shared
 
 
