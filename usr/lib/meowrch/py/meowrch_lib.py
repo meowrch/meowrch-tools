@@ -263,20 +263,15 @@ def write_state(state: dict) -> None:
     subprocess.run(["sudo", "chmod", "644", str(path)], check=True)
 
 
-def installed_components(manifest: dict) -> list[str]:
-    """Window managers the user has, from state when available and pacman otherwise.
-
-    Detection uses each component's *primary* package, not any of its packages:
-    Hyprland and Niri share fourteen of them (waybar, hyprlock, awww, uwsm ...),
-    so "any package present" would report both installed as soon as either is.
-    """
-    if state_is_recorded():
+def installed_components(manifest: dict, packages: set[str] | None = None) -> list[str]:
+    """Use recorded choices for display, or the supplied package inventory."""
+    if packages is None and state_is_recorded():
         return sorted(load_state().get("wm", {}))
 
     found = []
     for name, spec in manifest["components"].items():
         primary = spec.get("primary") or (spec.get("pacman") or [None])[0]
-        if primary and is_installed(primary):
+        if primary and (primary in packages if packages is not None else is_installed(primary)):
             found.append(name)
     return sorted(found)
 
@@ -323,6 +318,18 @@ def is_installed(package: str) -> bool:
     ).returncode == 0
 
 
+def installed_package_names() -> set[str]:
+    try:
+        result = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        fail(f"Could not read installed packages: {detail.strip()}")
+    names = result.stdout.splitlines()
+    if not valid_package_list(names):
+        fail("Unexpected package inventory from pacman; nothing was removed.")
+    return set(names)
+
+
 def detect_aur_helper() -> str | None:
     for helper in ("yay", "paru"):
         if shutil.which(helper):
@@ -366,7 +373,7 @@ def remove_packages(packages: list[str]) -> None:
         return
     info(f"Removing packages: {' '.join(packages)}")
     rc = subprocess.run(
-        ["sudo", "pacman", "-Rns", "--noconfirm", *packages]
+        ["sudo", "pacman", "-R", "--noconfirm", *packages]
     ).returncode
     if rc != 0:
         fail(f"Failed to remove: {', '.join(packages)}")

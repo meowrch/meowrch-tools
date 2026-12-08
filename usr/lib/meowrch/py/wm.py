@@ -230,18 +230,6 @@ def cmd_remove(args: list[str]) -> int:
     manifest = lib.manifest_with_release_packages(lib.load_manifest())
     name = args[0]
     spec = lib.component(manifest, name)
-    installed = lib.installed_components(manifest)
-
-    if name not in installed:
-        lib.warn(f"{name} is not installed.")
-        return 0
-
-    if len(installed) == 1:
-        lib.fail(
-            f"{name} is the only window manager installed.\n"
-            "Install another one first: meowrch wm add <name>"
-        )
-
     session = current_session_wm()
     if session == name:
         lib.fail(
@@ -249,15 +237,23 @@ def cmd_remove(args: list[str]) -> int:
             "Log out, start a different session, then remove it."
         )
 
+    packages = lib.installed_package_names()
+    detected = set(lib.installed_components(manifest, packages))
+    if name not in detected:
+        lib.warn(f"{name} is not installed.")
+        return 0
+
+    if not (detected - {name}):
+        lib.fail(
+            f"{name} is the only window manager installed.\n"
+            "Install another one first: meowrch wm add <name>"
+        )
+
+    installed = sorted(detected | set(lib.load_state()["wm"]) | ({session} if session else set()))
     shared = lib.packages_owned_by_others(manifest, name, installed)
-    removable_pkgs = [
-        pkg for pkg in [*spec.get("pacman", []), *spec.get("aur", [])]
-        if pkg not in shared
-    ]
-    kept_pkgs = sorted(
-        pkg for pkg in [*spec.get("pacman", []), *spec.get("aur", [])]
-        if pkg in shared
-    )
+    owned = [pkg for pkg in dict.fromkeys([*spec.get("pacman", []), *spec.get("aur", [])]) if pkg in packages]
+    removable_pkgs = [pkg for pkg in owned if pkg not in shared]
+    kept_pkgs = sorted(pkg for pkg in owned if pkg in shared)
     own_cfgs, protected_cfgs = lib.removal_plan(manifest, name, installed)
 
     print(f"\nRemoving {name}: {spec['description']}\n")

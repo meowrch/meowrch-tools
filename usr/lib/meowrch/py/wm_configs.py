@@ -188,25 +188,41 @@ def _pending_file(root: Path, relative: Path) -> bool:
     return not (target.exists() or target.is_symlink())
 
 
-def _can_install(root: Path, relative: Path) -> bool:
+NIRI_THEME = Path("niri/theme.kdl")
+NIRI_THEME_TEMPLATE = Path("niri/theme.kdl.pawlette")
+
+
+def _can_install(root: Path, relative: Path, niri_render: Path | None = None) -> bool:
     if not _pending_file(root, relative):
         return False
-    # Adding a stock template to a hand-written config would let the next
-    # theme change overwrite that config, even though wm add itself did not.
-    return relative.suffix != ".pawlette" or _pending_file(root, relative.with_suffix(""))
+    if relative.suffix != ".pawlette" or _pending_file(root, relative.with_suffix("")):
+        return True
+    # A new template must not take ownership of a hand-written config.
+    if relative != NIRI_THEME_TEMPLATE or niri_render is None:
+        return False
+    theme = root / NIRI_THEME
+    try:
+        return not theme.is_symlink() and theme.is_file() and theme.read_bytes() == niri_render.read_bytes()
+    except OSError:
+        return False
 
 
-def _render_templates(repo: Path, work: Path, config: Path, files: dict[Path, Path]) -> None:
+def _render_templates(repo: Path, work: Path, config: Path, files: dict[Path, Path]) -> Path | None:
     pending = {
         relative: source for relative, source in files.items()
         if relative.suffix == ".pawlette" and _pending_file(config, relative.with_suffix(""))
     }
+    theme_output = config / NIRI_THEME
+    compare_niri = (NIRI_THEME_TEMPLATE in files and _pending_file(config, NIRI_THEME_TEMPLATE)
+                    and not theme_output.is_symlink() and theme_output.is_file())
+    if compare_niri:
+        pending[NIRI_THEME_TEMPLATE] = files[NIRI_THEME_TEMPLATE]
     if not pending:
-        return
+        return None
     pawlette = shutil.which("pawlette")
     if not pawlette:
         lib.warn("Pawlette is not installed; only the tagged config files and templates will be added.")
-        return
+        return None
 
     stage = work / "render"
     data = work / "data"
@@ -233,8 +249,8 @@ def _render_templates(repo: Path, work: Path, config: Path, files: dict[Path, Pa
         ).returncode == 0
 
     palette = _xdg("XDG_STATE_HOME", ".local/state") / "pawlette/active_palette.json"
+    rendered = False
     try:
-        rendered = False
         if palette.is_file():
             target = state / "pawlette/active_palette.json"
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -245,16 +261,21 @@ def _render_templates(repo: Path, work: Path, config: Path, files: dict[Path, Pa
             target = data / "pawlette/themes" / THEME / "colors.toml"
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(theme, target)
-            render("apply", "theme", THEME)
+            rendered = render("apply", "theme", THEME)
     except (OSError, subprocess.TimeoutExpired) as exc:
         lib.warn(f"Could not render the new templates: {exc}")
+    niri_render = None
     for relative in pending:
         output = relative.with_suffix("")
         rendered_file = stage / output
-        if rendered_file.is_file() and not rendered_file.is_symlink():
-            files[output] = rendered_file
+        if rendered and rendered_file.is_file() and not rendered_file.is_symlink():
+            if compare_niri and relative == NIRI_THEME_TEMPLATE:
+                niri_render = rendered_file
+            else:
+                files[output] = rendered_file
         elif output not in files:
             lib.warn(f"Could not generate {output}; the .pawlette template can be rendered later.")
+    return niri_render
 
 
 @dataclass
@@ -263,6 +284,7 @@ class ConfigPlan:
     spec: dict
     root: Path
     files: dict[Path, Path]
+    niri_render: Path | None = None
 
     def install(self) -> int:
         """Publish complete files without overwriting even a dangling symlink."""
@@ -271,7 +293,7 @@ class ConfigPlan:
         # Publish templates before their outputs and entrypoints last, so the
         # template check sees pre-existing configs, not files we just added.
         for relative in sorted(self.files, key=lambda path: (path in entrypoints, path.suffix != ".pawlette", path)):
-            if not _can_install(self.root, relative):
+            if not _can_install(self.root, relative, self.niri_render):
                 continue
             source = self.files[relative]
             target = self.root / relative
@@ -330,5 +352,10 @@ def prepare(work: Path, name: str, installed_version: str, fallback: dict) -> Co
     # Validate destination parents before a package transaction.
     for relative in files:
         _pending_file(root, relative)
-    _render_templates(repo, work, root, files)
-    return ConfigPlan(tag, spec, root, {path: source for path, source in files.items() if _can_install(root, path)})
+    niri_render = _render_templates(repo, work, root, files)
+    ready = {path: source for path, source in files.items() if _can_install(root, path, niri_render)}
+    if (NIRI_THEME_TEMPLATE in files and NIRI_THEME_TEMPLATE not in ready
+            and _pending_file(root, NIRI_THEME_TEMPLATE)):
+        lib.warn(f"Keeping {root / NIRI_THEME} without a template. Move it to a backup path and "
+                 "rerun 'meowrch wm add niri' to enable automatic themes.")
+    return ConfigPlan(tag, spec, root, ready, niri_render)

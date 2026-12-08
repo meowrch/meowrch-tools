@@ -58,6 +58,7 @@ def release_repo(tmp_path_factory):
             for path, contents in {
                 "home/.config/niri/default/binds.kdl": "4.2 bindings\n",
                 "home/.config/niri/userprefs.kdl": "4.2 userprefs\n",
+                "home/.config/niri/theme.kdl.pawlette": "// Pawlette renders this template to theme.kdl.\n\ncolor {{color_primary}}\n",
                 "home/.config/hypr/hyprlock.conf": "shared lock screen\n",
                 "home/.config/hypr/hyprlock.conf.pawlette": "lock {{color_primary}}\n",
                 "home/.config/waybar/config.jsonc": "4.2 Waybar\n",
@@ -103,13 +104,19 @@ def env(tmp_path, release_repo):
     shim("pacman", f'''
 printf "pacman %s\\n" "$*" >> {calls}
 case "$1" in
+  -Qq)
+    if [ "${{TEST_PACMAN_QUERY_STATUS:-0}}" != 0 ]; then exit 1; fi
+    cat {installed} ;;
   -Q)
     grep -qx "$2" {installed} && {{ echo "$2 1.0-1"; exit 0; }}
     exit 1 ;;
   -S|-Sy)
     exit "${{TEST_PACMAN_INSTALL_STATUS:-0}}" ;;
-  -Rs|-Rns|-Rn)
-    exit 0 ;;
+  -R)
+    shift
+    for package in "$@"; do
+      [ "$package" = "--noconfirm" ] || grep -qxF "$package" {installed} || exit 1
+    done ;;
 esac
 exit 0
 ''')
@@ -132,6 +139,8 @@ exit 0
         "XDG_CACHE_HOME": str(home / ".cache"),
         "NO_COLOR": "1",
         "TERM": "dumb",
+        "XDG_CURRENT_DESKTOP": "",
+        "XDG_SESSION_DESKTOP": "",
     }
     run_env.pop("SUDO_USER", None)
     paths = {"home": home, "state": state, "calls": calls, "installed": installed, "bindir": bindir}
@@ -153,6 +162,11 @@ def out(result):
 def set_installed(env_tuple, packages):
     _, paths = env_tuple
     paths["installed"].write_text("\n".join(packages) + "\n" if packages else "")
+
+
+def set_installed_wms(env, *names):
+    installed = {pkg for name in names for group in ("pacman", "aur") for pkg in RELEASE_PACKAGES[name][group]}
+    set_installed(env, sorted(installed))
 
 
 def write_state(env_tuple, wms):
@@ -307,6 +321,64 @@ def test_wm_add_installs_configs_from_the_users_release(env):
     assert not (config / "bspwm").exists()
 
 
+@pytest.fixture
+def themed_env(env):
+    env_vars, paths = env
+    palette = Path(env_vars["XDG_STATE_HOME"]) / "pawlette/active_palette.json"
+    palette.parent.mkdir(parents=True)
+    palette.write_text(json.dumps({"color_primary": "#cba6f7"}))
+    renderer = paths["bindir"] / "pawlette"
+    renderer.write_text("""#!/usr/bin/python3
+import json
+import os
+import sys
+from pathlib import Path
+
+assert sys.argv[1:] == ["render", "--skip-plugins"]
+state = Path(os.environ["XDG_STATE_HOME"])
+palette = json.loads((state / "pawlette/active_palette.json").read_text())
+for template in Path(os.environ["XDG_CONFIG_HOME"]).rglob("*.pawlette"):
+    output = template.read_text().replace("{{color_primary}}", palette["color_primary"])
+    template.with_suffix("").write_text(output)
+""")
+    renderer.chmod(0o755)
+    return env
+
+
+def test_wm_add_niri_installs_theme_template_and_its_output(themed_env):
+    result = run(themed_env, "wm", "add", "niri", stdin="y\n")
+    assert result.returncode == 0, out(result)
+    config = themed_env[1]["home"] / ".config/niri"
+    template = (config / "theme.kdl.pawlette").read_text()
+    assert "{{color_primary}}" in template
+    assert (config / "theme.kdl").read_text() == template.replace("{{color_primary}}", "#cba6f7")
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["stock-render", "edited-render"])
+def test_wm_add_niri_restores_template_only_for_matching_output(themed_env, edited):
+    install = run(themed_env, "wm", "add", "niri", stdin="y\n")
+    assert install.returncode == 0, out(install)
+    set_installed_wms(themed_env, "niri")
+    config = themed_env[1]["home"] / ".config/niri"
+    template = config / "theme.kdl.pawlette"
+    template.unlink()
+    theme = config / "theme.kdl"
+    original = theme.read_text()
+    if edited:
+        original = original.replace("#cba6f7", "#ffffff")
+        theme.write_text(original)
+    prefs = config / "userprefs.kdl"
+    prefs.write_text("my keybindings\n")
+
+    repair = run(themed_env, "wm", "add", "niri", stdin="y\n")
+
+    assert repair.returncode == 0, out(repair)
+    assert template.exists() == (not edited)
+    assert theme.read_text() == original
+    assert prefs.read_text() == "my keybindings\n"
+    assert ("enable automatic themes" in out(repair)) == edited
+
+
 def test_wm_add_records_state(env):
     write_state(env, ["hyprland"])
     result = run(env, "wm", "add", "niri", stdin="y\n")
@@ -391,11 +463,13 @@ def test_wm_add_explains_an_unsupported_config_root_before_installing(env, tmp_p
 def test_wm_remove_uses_packages_recorded_by_legacy_wm_add(env):
     (env[1]["state"] / "version").write_text("4.1.1\n")
     write_state(env, ["bspwm"])
+    set_installed(env, ["bspwm", "polybar"])
     added = run(env, "wm", "add", "hyprland", stdin="y\n")
     assert added.returncode == 0, out(added)
+    set_installed(env, ["bspwm", "hyprland", "waybar", "mewline", "legacy-hypr-tool", "grimblast-git"])
     removed = run(env, "wm", "remove", "hyprland", stdin="2\ny\n")
     assert removed.returncode == 0, out(removed)
-    packages = next(c.split() for c in calls(env) if c.startswith("sudo pacman -Rns"))
+    packages = next(c.split() for c in calls(env) if c.startswith("sudo pacman -R "))
     assert "legacy-hypr-tool" in packages
     assert "mewline" not in packages  # Still needed by BSPWM on this release.
     assert "grimblast-git" not in packages
@@ -461,7 +535,8 @@ def test_wm_add_unknown_name(env):
 # ──────────────────────────────────────────────────────────────────────────────
 
 def test_wm_remove_refuses_the_last_window_manager(env):
-    write_state(env, ["niri"])
+    write_state(env, ["niri", "bspwm"])
+    set_installed_wms(env, "niri")
     result = run(env, "wm", "remove", "niri", stdin="2\ny\n")
     assert result.returncode == 1
     assert "only window manager" in out(result)
@@ -475,15 +550,15 @@ def test_wm_remove_refuses_the_running_session(env, tmp_path):
     assert "running niri" in out(result)
 
 
-def test_wm_remove_keeps_shared_packages(env):
-    """Removing hyprland while niri stays must not take waybar/hyprlock with it."""
-    write_state(env, ["hyprland", "niri"])
-    env[0]["XDG_CURRENT_DESKTOP"] = "niri"
+def test_wm_remove_keeps_packages_for_an_unrecorded_session(env):
+    write_state(env, ["hyprland", "bspwm"])
+    set_installed_wms(env, "hyprland", "bspwm", "niri")
+    env[0]["XDG_CURRENT_DESKTOP"] = "bspwm"
 
     result = run(env, "wm", "remove", "hyprland", stdin="2\ny\n")
     assert result.returncode == 0, out(result)
 
-    removal = next((c for c in calls(env) if "-Rns" in c), "")
+    removal = next((c for c in calls(env) if c.startswith("sudo pacman -R ")), "")
     assert removal, f"no removal call: {calls(env)}"
     removed = set(removal.split())
     for shared in ("waybar", "hyprlock", "awww", "uwsm", "grim", "slurp", "swaync"):
@@ -492,6 +567,7 @@ def test_wm_remove_keeps_shared_packages(env):
 
 
 def test_wm_remove_with_backup_moves_configs(env):
+    set_installed_wms(env, "hyprland", "niri")
     env[0]["XDG_CURRENT_DESKTOP"] = "niri"
     home = env[1]["home"]
     (home / ".config/hypr/default").mkdir(parents=True)
@@ -512,6 +588,7 @@ def test_wm_remove_with_backup_moves_configs(env):
 
 
 def test_wm_remove_keeping_configs(env):
+    set_installed_wms(env, "hyprland", "niri")
     env[0]["XDG_CURRENT_DESKTOP"] = "niri"
     home = env[1]["home"]
     (home / ".config/hypr").mkdir(parents=True)
@@ -525,6 +602,7 @@ def test_wm_remove_keeping_configs(env):
 
 
 def test_wm_remove_can_be_cancelled_at_the_config_prompt(env):
+    set_installed_wms(env, "hyprland", "niri")
     env[0]["XDG_CURRENT_DESKTOP"] = "niri"
     home = env[1]["home"]
     (home / ".config/hypr").mkdir(parents=True)
@@ -533,31 +611,58 @@ def test_wm_remove_can_be_cancelled_at_the_config_prompt(env):
     result = run(env, "wm", "remove", "hyprland", stdin="3\n")
     assert result.returncode == 0
     assert "Cancelled" in out(result)
-    assert not [c for c in calls(env) if "-Rns" in c]
+    assert not [c for c in calls(env) if c.startswith("sudo ")]
     assert "hyprland" in json.loads((env[1]["state"] / "components.json").read_text())["wm"]
 
 
 def test_wm_remove_not_installed_is_a_no_op(env):
+    set_installed_wms(env, "hyprland", "niri")
     write_state(env, ["hyprland", "niri"])
     result = run(env, "wm", "remove", "bspwm", stdin="2\ny\n")
     assert result.returncode == 0
     assert "not installed" in out(result)
 
 
-def test_wm_remove_keeps_only_the_shared_file_inside_a_removed_directory(env):
-    """A single protected file must not spare the whole directory."""
-    env[0]["XDG_CURRENT_DESKTOP"] = "niri"
+def test_wm_remove_preserves_the_unrecorded_session_lock_config(env):
+    set_installed_wms(env, "hyprland", "bspwm", "niri")
+    env[0]["XDG_CURRENT_DESKTOP"] = "bspwm"
     home = env[1]["home"]
     (home / ".config/hypr/default").mkdir(parents=True)
     (home / ".config/hypr/hyprland.lua").write_text("-- x\n")
     (home / ".config/hypr/default/general.lua").write_text("-- y\n")
     (home / ".config/hypr/hyprlock.conf").write_text("-- lock\n")
-    write_state(env, ["hyprland", "niri"])
+    (home / ".config/hypr/hyprlock.conf.pawlette").write_text("-- lock template\n")
+    write_state(env, ["hyprland", "bspwm"])
 
     # "Move to backup" is what deletes the originals; "keep" leaves everything.
     result = run(env, "wm", "remove", "hyprland", stdin="1\ny\n")
     assert result.returncode == 0, out(result)
 
     assert (home / ".config/hypr/hyprlock.conf").is_file()
+    assert (home / ".config/hypr/hyprlock.conf.pawlette").is_file()
     assert not (home / ".config/hypr/hyprland.lua").exists()
     assert not (home / ".config/hypr/default").exists()
+
+
+
+def test_wm_remove_legacy_bspwm_skips_packages_that_are_not_installed(env):
+    (env[1]["state"] / "version").write_text("4.1.1\n")
+    write_state(env, ["bspwm", "hyprland"])
+    set_installed(env, ["bspwm", "feh", "hyprland"])
+
+    removed = run(env, "wm", "remove", "bspwm", stdin="2\ny\n")
+
+    assert removed.returncode == 0, out(removed)
+    assert [c for c in calls(env) if c.startswith("sudo ")] == ["sudo pacman -R --noconfirm bspwm feh"]
+
+
+def test_wm_remove_aborts_when_the_package_inventory_is_unavailable(env):
+    write_state(env, ["bspwm", "hyprland"])
+    set_installed_wms(env, "bspwm", "hyprland")
+    env[0]["TEST_PACMAN_QUERY_STATUS"] = "1"
+
+    removed = run(env, "wm", "remove", "bspwm", stdin="1\ny\n")
+
+    assert removed.returncode == 1
+    assert "Could not read installed packages" in out(removed)
+    assert not [c for c in calls(env) if c.startswith("sudo ")]
